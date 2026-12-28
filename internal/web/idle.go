@@ -14,12 +14,35 @@ type IdleTracker struct {
 	idleTimeout       time.Duration
 	postDecisionGrace time.Duration
 	activeCount       func() int
+	extraCounters     []func() int
 	onShutdown        func()
 
 	mu      sync.Mutex
 	timer   *time.Timer
 	stopped bool
 	settled bool
+}
+
+// AddActiveCounter registers an additional active-work counter (e.g. in-flight webhook
+// callback deliveries) that blocks idle/post-decision shutdown while > 0.
+func (t *IdleTracker) AddActiveCounter(fn func() int) {
+	if t == nil || fn == nil {
+		return
+	}
+	t.mu.Lock()
+	t.extraCounters = append(t.extraCounters, fn)
+	t.mu.Unlock()
+}
+
+func (t *IdleTracker) totalActiveLocked() int {
+	total := 0
+	if t.activeCount != nil {
+		total += t.activeCount()
+	}
+	for _, fn := range t.extraCounters {
+		total += fn()
+	}
+	return total
 }
 
 // NewIdleTracker creates an IdleTracker. If idleTimeout <= 0, auto-exit is disabled.
@@ -73,7 +96,7 @@ func (t *IdleTracker) NotifyActivity() {
 	if t.stopped {
 		return
 	}
-	if t.activeCount != nil && t.activeCount() > 0 {
+	if t.totalActiveLocked() > 0 {
 		if t.timer != nil {
 			t.timer.Stop()
 			t.timer = nil
@@ -100,7 +123,7 @@ func (t *IdleTracker) NotifySettled() {
 		return
 	}
 	t.settled = true
-	if t.activeCount != nil && t.activeCount() > 0 {
+	if t.totalActiveLocked() > 0 {
 		if t.timer != nil {
 			t.timer.Stop()
 			t.timer = nil
@@ -124,8 +147,8 @@ func (t *IdleTracker) armLocked(d time.Duration) {
 			t.mu.Unlock()
 			return
 		}
-		if t.activeCount != nil && t.activeCount() > 0 {
-			// Active request arrived right as timer fired; do not shut down.
+		if t.totalActiveLocked() > 0 {
+			// Active request or in-flight callback arrived right as timer fired; do not shut down.
 			t.timer = nil
 			t.mu.Unlock()
 			return

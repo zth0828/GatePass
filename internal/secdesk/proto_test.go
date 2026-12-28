@@ -2,6 +2,7 @@ package secdesk
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"image/png"
@@ -111,8 +112,34 @@ func TestInputEncoders(t *testing.T) {
 	if err != nil || cn != 3 || len(clickRaw) != 3*InputSize {
 		t.Fatalf("EncodeNormalizedMouseClick: cn=%d len=%d err=%v", cn, len(clickRaw), err)
 	}
+	if flags := binary.LittleEndian.Uint32(clickRaw[20:24]); flags&mouseEventVirtualDesk != 0 {
+		t.Fatalf("expected primary-monitor click without MOUSEEVENTF_VIRTUALDESK, got flags=0x%x", flags)
+	}
 	if _, _, err := EncodeNormalizedMouseClick(1.2, 0.5); err == nil {
 		t.Fatal("expected error for out-of-range coordinate")
+	}
+
+	// Single monitor matches primary mode (no virtual desktop flag)
+	single, _, err := EncodeRectMouseClick(0.5, 0.5, Rect{0, 0, 1920, 1080}, Rect{0, 0, 1920, 1080})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags := binary.LittleEndian.Uint32(single[20:24]); flags&mouseEventVirtualDesk != 0 {
+		t.Fatalf("expected single-monitor click without MOUSEEVENTF_VIRTUALDESK, got flags=0x%x", flags)
+	}
+
+	// Multi-monitor with secondary monitor left of primary (virtual starts at -1920)
+	multi, _, err := EncodeRectMouseClick(0.5, 0.5, Rect{0, 0, 1920, 1080}, Rect{-1920, 0, 1920, 1080})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags := binary.LittleEndian.Uint32(multi[20:24]); flags&mouseEventVirtualDesk == 0 {
+		t.Fatalf("expected multi-monitor click with MOUSEEVENTF_VIRTUALDESK, got flags=0x%x", flags)
+	}
+	absX := int32(binary.LittleEndian.Uint32(multi[8:12]))
+	// Center of primary [0..1919] is ~959.5, which in [-1920..1919] (span 3839) is ~0.75 * 65535 = 49151
+	if absX < 48500 || absX > 49800 {
+		t.Fatalf("unexpected multi-monitor virtual absX=%d (expected ~49151)", absX)
 	}
 }
 
@@ -134,5 +161,82 @@ func TestEncodeBGRAToPNG(t *testing.T) {
 	}
 	if img.Bounds().Dx() != 2 || img.Bounds().Dy() != 2 {
 		t.Fatalf("unexpected bounds: %v", img.Bounds())
+	}
+}
+
+type fakeSignedHandler struct {
+	mintCalled bool
+	execCalled bool
+	uacMode    string
+}
+
+func (f *fakeSignedHandler) MintChallengeJSON(_ context.Context, reqJSON []byte) ([]byte, error) {
+	f.mintCalled = true
+	return append([]byte("mint:"), reqJSON...), nil
+}
+
+func (f *fakeSignedHandler) ExecuteSignedJSON(_ context.Context, reqJSON []byte, execUAC func(mode string, x, y *float64) error) ([]byte, error) {
+	f.execCalled = true
+	if execUAC != nil {
+		if err := execUAC("yes", nil, nil); err != nil {
+			return nil, err
+		}
+	}
+	return append([]byte("exec:"), reqJSON...), nil
+}
+
+func TestVersion2SignedProtocolAndRejectUnauthenticatedOps(t *testing.T) {
+	if Version != 2 {
+		t.Fatalf("expected Version=2, got %d", Version)
+	}
+	if OpMintChallenge != 10 || OpExecuteSigned != 11 {
+		t.Fatalf("unexpected v0.4 opcodes: mint=%d exec=%d", OpMintChallenge, OpExecuteSigned)
+	}
+
+	handler := &fakeSignedHandler{}
+	var readOnlyOps []byte
+	forwardRO := func(op byte, body []byte) ([]byte, error) {
+		readOnlyOps = append(readOnlyOps, op)
+		return []byte("ro-ok"), nil
+	}
+	uacInvoked := false
+	execUAC := func(mode string, x, y *float64) error {
+		uacInvoked = true
+		handler.uacMode = mode
+		return nil
+	}
+
+	// 1. Read-only ops (OpHello, OpState, OpGrab) are allowed unauthenticated for UAC preview capture.
+	for _, op := range []byte{OpHello, OpState, OpGrab} {
+		out, err := DispatchPipeOp(context.Background(), op, nil, handler, forwardRO, execUAC)
+		if err != nil || string(out) != "ro-ok" {
+			t.Fatalf("expected read-only op %d allowed, got out=%q err=%v", op, string(out), err)
+		}
+	}
+	if len(readOnlyOps) != 3 {
+		t.Fatalf("expected 3 read-only forwards, got %d", len(readOnlyOps))
+	}
+
+	// 2. ALL legacy unauthenticated write/exec ops MUST be strictly rejected!
+	for _, op := range []byte{OpInput, OpSAS, OpInputSecure, OpExecAction, OpExecAdhoc, OpAddAction} {
+		_, err := DispatchPipeOp(context.Background(), op, []byte(`{}`), handler, forwardRO, execUAC)
+		if !errors.Is(err, ErrUnauthenticatedOpDisabled) {
+			t.Fatalf("expected ErrUnauthenticatedOpDisabled for legacy op %d, got: %v", op, err)
+		}
+	}
+
+	// 3. OpMintChallenge (10) & OpExecuteSigned (11) route cleanly to SignedHandler + execUAC callback.
+	mintReply, err := DispatchPipeOp(context.Background(), OpMintChallenge, []byte(`{"kind":"uac"}`), handler, forwardRO, execUAC)
+	if err != nil || !handler.mintCalled || string(mintReply) != `mint:{"kind":"uac"}` {
+		t.Fatalf("OpMintChallenge failed: reply=%q err=%v", string(mintReply), err)
+	}
+	execReply, err := DispatchPipeOp(context.Background(), OpExecuteSigned, []byte(`{"challenge_id":"chg_1"}`), handler, forwardRO, execUAC)
+	if err != nil || !handler.execCalled || !uacInvoked || handler.uacMode != "yes" || string(execReply) != `exec:{"challenge_id":"chg_1"}` {
+		t.Fatalf("OpExecuteSigned failed: reply=%q uac=%v err=%v", string(execReply), uacInvoked, err)
+	}
+
+	// 4. Missing SignedHandler fails closed.
+	if _, err := DispatchPipeOp(context.Background(), OpMintChallenge, []byte(`{}`), nil, forwardRO, execUAC); err == nil {
+		t.Fatal("expected error when SignedHandler is nil")
 	}
 }

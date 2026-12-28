@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zth0828/gatepass/internal/auth"
@@ -71,16 +72,34 @@ func DialAdmin(paths config.Paths) (*Client, error) {
 	return dialLoopback(paths.AdminAddrPath(), paths.AdminTokenPath())
 }
 
+func validateLoopbackAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid IPC address %q: %w", addr, err)
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		return fmt.Errorf("refusing non-loopback IPC address %q (expected 127.0.0.1 or ::1)", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid IPC port in %q", addr)
+	}
+	return nil
+}
+
 func dialLoopback(addrPath, tokenPath string) (*Client, error) {
 	addrBytes, err := os.ReadFile(addrPath)
 	if err != nil {
 		return nil, fmt.Errorf("read IPC addr %s (is `gatepass serve` running?): %w", addrPath, err)
 	}
+	addr := strings.TrimSpace(string(addrBytes))
+	if err := validateLoopbackAddr(addr); err != nil {
+		return nil, fmt.Errorf("unsafe IPC addr file %s: %w", addrPath, err)
+	}
 	tokBytes, err := os.ReadFile(tokenPath)
 	if err != nil {
 		return nil, fmt.Errorf("read IPC token %s: %w", tokenPath, err)
 	}
-	addr := strings.TrimSpace(string(addrBytes))
 	tok := strings.TrimSpace(string(tokBytes))
 	return NewClientWithDialer("http://"+addr, tok, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var d net.Dialer

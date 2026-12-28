@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -286,7 +287,11 @@ actions:
 	}
 
 	// Build real gatepass binary into cfgDir to test true on-demand detached spawn + idle auto-exit.
-	binPath := filepath.Join(cfgDir, "gatepass-test-bin")
+	binName := "gatepass-test-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(cfgDir, binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/gatepass")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build gatepass test binary: %v\n%s", err, string(out))
@@ -403,5 +408,22 @@ func TestMCPRejectsMissingSummaryOrReason(t *testing.T) {
 				t.Fatalf("expected error containing %q, got: %s", tc.wantSub, text)
 			}
 		})
+	}
+}
+
+func TestOnDemandBackendSurfacesActionsLoadError(t *testing.T) {
+	paths := config.Paths{ConfigDir: t.TempDir()}
+	badActions := filepath.Join(paths.ConfigDir, "actions.yaml")
+	if err := os.WriteFile(badActions, []byte("version: 99\nactions: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEPASS_ACTIONS_FILE", badActions)
+
+	st, err := NewOnDemandBackend(paths, ipc.LaunchOptions{}).Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.ActionsLoaded != 0 || st.ActionsError == "" {
+		t.Fatalf("expected actions_error surfaced when actions.yaml is invalid, got %+v", st)
 	}
 }

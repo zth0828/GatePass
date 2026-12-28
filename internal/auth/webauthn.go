@@ -4,9 +4,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,9 +19,11 @@ import (
 var (
 	ErrInvalidEnrollToken = errors.New("enrollment token is invalid, already used, or expired")
 	ErrNoCredentials      = errors.New("no enrolled passkeys; run `gatepass enroll` first")
+	ErrMissingRPConfig    = errors.New("credentials.json is missing authoritative rp_id/rp_origins; run `gatepass enroll --root`")
 	ErrChallengeNotFound  = errors.New("webauthn challenge not found or expired")
 	ErrPayloadTampered    = errors.New("request payload hash does not match signed challenge")
 	ErrUserNotVerified    = errors.New("authenticator did not perform user verification (biometric/PIN required)")
+	ErrUserNotPresent     = errors.New("authenticator did not confirm user presence (UP=1 required)")
 )
 
 // EnrollToken tracks a short-lived one-time passkey enrollment token.
@@ -122,6 +126,111 @@ func ComputeBoundChallenge(requestID string, canonicalPayload []byte, nonce []by
 	h.Write([]byte("|"))
 	h.Write(nonce)
 	return h.Sum(nil)
+}
+
+// ComputePrivilegedBoundChallenge binds a v0.4 privileged helper challenge cryptographically to:
+// SHA-256(request_id || "|" || challenge_id || "|" || payload_sha256 || "|" || nonce).
+func ComputePrivilegedBoundChallenge(requestID, challengeID, payloadSHA256 string, nonce []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte(requestID))
+	h.Write([]byte("|"))
+	h.Write([]byte(challengeID))
+	h.Write([]byte("|"))
+	h.Write([]byte(payloadSHA256))
+	h.Write([]byte("|"))
+	h.Write(nonce)
+	return h.Sum(nil)
+}
+
+// NewWebAuthnForStore constructs a webauthn.WebAuthn instance using the authoritative
+// rp_id and rp_origins stored inside root/SYSTEM-owned credentials.json.
+func NewWebAuthnForStore(store *Store) (*webauthn.WebAuthn, error) {
+	if store == nil {
+		return nil, errors.New("nil credential store")
+	}
+	rpID := strings.TrimSpace(store.RPID())
+	origins := store.RPOrigins()
+	cleanOrigins := make([]string, 0, len(origins))
+	for _, o := range origins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			cleanOrigins = append(cleanOrigins, trimmed)
+		}
+	}
+	if rpID == "" || len(cleanOrigins) == 0 {
+		return nil, ErrMissingRPConfig
+	}
+	return webauthn.New(&webauthn.Config{
+		RPID:          rpID,
+		RPDisplayName: "GatePass",
+		RPOrigins:     cleanOrigins,
+		AuthenticatorSelection: protocol.AuthenticatorSelection{
+			ResidentKey:        protocol.ResidentKeyRequirementPreferred,
+			RequireResidentKey: protocol.ResidentKeyNotRequired(),
+			UserVerification:   protocol.VerificationRequired,
+		},
+		AttestationPreference: protocol.PreferNoAttestation,
+	})
+}
+
+// VerifyAssertionBytes independently verifies a raw W3C PublicKeyCredential assertion JSON
+// against the authoritative rp_id, rp_origins, and public keys stored in store.
+// Enforces type == "webauthn.get", UP == 1, UV == 1, exact bound challenge match,
+// COSE signature verification, and atomically updates SignCount and LastUsedAt in store.
+func VerifyAssertionBytes(store *Store, session webauthn.SessionData, expectedChallenge []byte, assertionJSON []byte) (*VerifiedAssertion, error) {
+	if store == nil {
+		return nil, errors.New("nil credential store")
+	}
+	user := store.User()
+	if len(user.Credentials) == 0 {
+		return nil, ErrNoCredentials
+	}
+	if len(expectedChallenge) == 0 {
+		return nil, ErrPayloadTampered
+	}
+
+	wa, err := NewWebAuthnForStore(store)
+	if err != nil {
+		return nil, err
+	}
+
+	expectedB64 := base64.RawURLEncoding.EncodeToString(expectedChallenge)
+	if subtle.ConstantTimeCompare([]byte(session.Challenge), []byte(expectedB64)) != 1 {
+		return nil, ErrPayloadTampered
+	}
+
+	parsed, err := protocol.ParseCredentialRequestResponseBytes(assertionJSON)
+	if err != nil {
+		return nil, fmt.Errorf("parse webauthn assertion: %w", err)
+	}
+	if parsed.Response.CollectedClientData.Type != protocol.AssertCeremony {
+		return nil, fmt.Errorf("unexpected webauthn ceremony type %q (expected %q)", parsed.Response.CollectedClientData.Type, protocol.AssertCeremony)
+	}
+	if subtle.ConstantTimeCompare([]byte(parsed.Response.CollectedClientData.Challenge), []byte(expectedB64)) != 1 {
+		return nil, ErrPayloadTampered
+	}
+	if !parsed.Response.AuthenticatorData.Flags.HasUserPresent() {
+		return nil, ErrUserNotPresent
+	}
+	if !parsed.Response.AuthenticatorData.Flags.HasUserVerified() {
+		return nil, ErrUserNotVerified
+	}
+
+	session.UserVerification = protocol.VerificationRequired
+	cred, err := wa.ValidateLogin(user, session, parsed)
+	if err != nil {
+		return nil, fmt.Errorf("verify assertion: %w", err)
+	}
+
+	label, err := store.UpdateCredentialSignCount(cred.ID, cred.Authenticator.SignCount, cred.Authenticator.CloneWarning)
+	if err != nil {
+		return nil, fmt.Errorf("update credential sign count: %w", err)
+	}
+	return &VerifiedAssertion{
+		CredentialID:       cred.ID,
+		CredentialIDPrefix: CredentialIDPrefix(cred.ID),
+		DeviceLabel:        label,
+		SignCount:          cred.Authenticator.SignCount,
+	}, nil
 }
 
 // CreateEnrollToken generates a single-use enrollment token with the given TTL.

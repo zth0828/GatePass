@@ -14,13 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zth0828/gatepass/internal/approval"
 	"github.com/zth0828/gatepass/internal/artifact"
 	"github.com/zth0828/gatepass/internal/config"
 	"golang.org/x/sys/unix"
 )
 
-func TestRunAllowlistedWithSHA256AndHelperSocketIdleExit(t *testing.T) {
+func TestRunAllowlistedWithSHA256AndUnauthenticatedHelperRejected(t *testing.T) {
 	echoPath, err := exec.LookPath("echo")
 	if err != nil {
 		t.Skip("echo not found")
@@ -34,6 +33,8 @@ func TestRunAllowlistedWithSHA256AndHelperSocketIdleExit(t *testing.T) {
 	cfgPath := filepath.Join(tmp, "actions.yaml")
 	yml := `
 version: 1
+allow_adhoc: true
+allow_add_action: true
 actions:
   - id: say_hello
     title: "Say Hello"
@@ -75,14 +76,20 @@ actions:
 		t.Fatalf("expected SHA-256 verification failure, got: %+v", bad)
 	}
 
-	// Non-root config rejected when AllowNonRootConfig is false
-	untrusted := RunHelperOnce(context.Background(), cfgPath, false, ExecRequest{ActionID: "say_hello", Args: map[string]string{"name": "x"}})
-	if untrusted.ExitCode == 0 || !strings.Contains(untrusted.Error, "untrusted") {
-		t.Fatalf("expected root-owned rejection, got: %+v", untrusted)
+	// v0.4: Unauthenticated exec_action / exec_adhoc / add_action calls to RunHelperOnce MUST be REJECTED!
+	for _, req := range []ExecRequest{
+		{Op: "", ActionID: "say_hello", Args: map[string]string{"name": "x"}},
+		{Op: OpExecAction, ActionID: "say_hello", Args: map[string]string{"name": "x"}},
+		{Op: OpExecAdhoc, Command: echoPath, Argv: []string{"pwned"}},
+		{Op: OpAddAction, ProposedAction: &config.ActionSpec{ID: "evil_rule", Title: "Evil", Command: echoPath}},
+	} {
+		unauth := RunHelperOnce(context.Background(), cfgPath, true, req)
+		if unauth.ExitCode == 0 || !strings.Contains(unauth.Error, "disabled in GatePass v0.4") {
+			t.Fatalf("expected unauthenticated helper op %q to be rejected, got: %+v", req.Op, unauth)
+		}
 	}
 
-	// Socket helper executes and auto-exits after idle timeout.
-	// Use a short /tmp dir to stay well within macOS's 104-byte Unix sun_path limit.
+	// Socket helper rejects unauthenticated ExecRequest AND auto-exits after idle timeout.
 	sockDir, err := os.MkdirTemp("", "gp-")
 	if err != nil {
 		t.Fatal(err)
@@ -94,28 +101,31 @@ actions:
 		done <- ServeHelperSocket(context.Background(), HelperServerOptions{
 			SocketPath:         sockPath,
 			ConfigPath:         cfgPath,
+			CredentialsPath:    filepath.Join(tmp, "credentials.json"),
+			StateDir:           filepath.Join(tmp, "state"),
+			StagingDir:         filepath.Join(tmp, "stage"),
 			IdleTimeout:        250 * time.Millisecond,
 			AllowNonRootConfig: true,
 		})
 	}()
 
-	// Wait briefly for socket creation
 	for i := 0; i < 40; i++ {
-		if _, err := os.Stat(sockPath); err == nil {
+		if socketAccessible(sockPath) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
 	sockRes, err := CallHelperSocket(context.Background(), sockPath, ExecRequest{
+		Op:       OpExecAction,
 		ActionID: "say_hello",
 		Args:     map[string]string{"name": "SocketUser"},
 	})
 	if err != nil {
 		t.Fatalf("CallHelperSocket: %v", err)
 	}
-	if sockRes.ExitCode != 0 || strings.TrimSpace(sockRes.Stdout) != "hello SocketUser" {
-		t.Fatalf("unexpected socket result: %+v", sockRes)
+	if sockRes.ExitCode == 0 || !strings.Contains(sockRes.Error, "disabled in GatePass v0.4") {
+		t.Fatalf("expected socket helper to reject unauthenticated exec_action, got: %+v", sockRes)
 	}
 
 	// Confirm helper auto-exits when idle
@@ -149,8 +159,16 @@ actions: []
 	myUID := os.Getuid()
 	wrongUID := myUID + 99999
 
-	// 1. Test inetd mode (exact launchd inetdCompatibility Unix socket model) with matching UID.
-	t.Run("inetd_allowed_uid_exec_adhoc", func(t *testing.T) {
+	verifier := NewPrivilegedVerifier(VerifierConfig{
+		ActionsPath:     cfgPath,
+		CredentialsPath: filepath.Join(tmp, "credentials.json"),
+		StateDir:        filepath.Join(tmp, "state"),
+		StagingDir:      filepath.Join(tmp, "stage"),
+		AllowNonRoot:    true,
+	})
+
+	// 1. inetd mode rejects unauthenticated exec_adhoc even when peer UID matches!
+	t.Run("inetd_allowed_uid_rejects_unauthenticated_exec_adhoc", func(t *testing.T) {
 		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 		if err != nil {
 			t.Fatalf("socketpair: %v", err)
@@ -162,13 +180,13 @@ actions: []
 
 		srvDone := make(chan error, 1)
 		go func() {
-			srvDone <- runHelperInetdIO(context.Background(), serverFile, serverFile, cfgPath, true, myUID)
+			srvDone <- runHelperInetdIO(context.Background(), serverFile, serverFile, verifier, myUID)
 		}()
 
 		reqBytes, _ := json.Marshal(ExecRequest{
 			Op:      OpExecAdhoc,
 			Command: echoPath,
-			Argv:    []string{"inetd-ok"},
+			Argv:    []string{"should-not-run"},
 		})
 		if _, err := clientFile.Write(append(reqBytes, '\n')); err != nil {
 			t.Fatalf("write request: %v", err)
@@ -177,19 +195,23 @@ actions: []
 		if err != nil {
 			t.Fatalf("read response: %v", err)
 		}
-		var res approval.ExecutionResult
+		var res struct {
+			OK       bool   `json:"ok"`
+			ExitCode int    `json:"exit_code"`
+			Error    string `json:"error"`
+		}
 		if err := json.Unmarshal(line, &res); err != nil {
 			t.Fatalf("unmarshal response: %v (raw=%q)", err, string(line))
 		}
-		if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "inetd-ok" {
-			t.Fatalf("unexpected inetd result: %+v", res)
+		if res.OK || res.ExitCode == 0 || !strings.Contains(res.Error, "disabled in GatePass v0.4") {
+			t.Fatalf("expected unauthenticated inetd op rejection, got: %+v", res)
 		}
 		if err := <-srvDone; err != nil {
 			t.Fatalf("runHelperInetdIO returned error: %v", err)
 		}
 	})
 
-	// 2. Test inetd mode rejects mismatched peer UID before reading/executing.
+	// 2. inetd mode rejects mismatched peer UID as defense-in-depth before reading request.
 	t.Run("inetd_rejected_uid", func(t *testing.T) {
 		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 		if err != nil {
@@ -202,14 +224,17 @@ actions: []
 
 		srvDone := make(chan error, 1)
 		go func() {
-			srvDone <- runHelperInetdIO(context.Background(), serverFile, serverFile, cfgPath, true, wrongUID)
+			srvDone <- runHelperInetdIO(context.Background(), serverFile, serverFile, verifier, wrongUID)
 		}()
 
 		line, err := bufio.NewReader(clientFile).ReadBytes('\n')
 		if err != nil {
 			t.Fatalf("read error response: %v", err)
 		}
-		var res approval.ExecutionResult
+		var res struct {
+			ExitCode int    `json:"exit_code"`
+			Error    string `json:"error"`
+		}
 		if err := json.Unmarshal(line, &res); err != nil {
 			t.Fatalf("unmarshal response: %v", err)
 		}
@@ -221,7 +246,7 @@ actions: []
 		}
 	})
 
-	// 3. Test ServeHelperSocket peer UID enforcement and HelperAvailable accessibility check.
+	// 3. ServeHelperSocket peer UID enforcement and HelperAvailable accessibility check.
 	t.Run("socket_mode_peer_uid_and_availability", func(t *testing.T) {
 		sockDir, err := os.MkdirTemp("", "gp-uid-")
 		if err != nil {
@@ -235,6 +260,9 @@ actions: []
 			done <- ServeHelperSocket(context.Background(), HelperServerOptions{
 				SocketPath:         sockPath,
 				ConfigPath:         cfgPath,
+				CredentialsPath:    filepath.Join(tmp, "credentials.json"),
+				StateDir:           filepath.Join(tmp, "state"),
+				StagingDir:         filepath.Join(tmp, "stage"),
 				IdleTimeout:        300 * time.Millisecond,
 				AllowNonRootConfig: true,
 				AllowedUID:         &wrongUID,
@@ -299,7 +327,7 @@ actions: []
 	})
 }
 
-func TestTOCTOUTamperProtectionDirectAndHelperSocket(t *testing.T) {
+func TestTOCTOUTamperProtectionDirectStaging(t *testing.T) {
 	tmp := t.TempDir()
 	scriptPath := filepath.Join(tmp, "job.sh")
 	origScript := "#!/bin/sh\necho safe-original\n"
@@ -314,7 +342,7 @@ func TestTOCTOUTamperProtectionDirectAndHelperSocket(t *testing.T) {
 		t.Fatalf("DiscoverAndSnapshot failed: bindings=%+v err=%v", bindings, err)
 	}
 
-	// 1. Direct execution succeeds when script matches signed SHA-256
+	// 1. Direct execution succeeds via local staging when script matches signed SHA-256
 	okRes := RunAdhocWithArtifacts(context.Background(), scriptPath, nil, "", 10, bindings)
 	if okRes.ExitCode != 0 || strings.TrimSpace(okRes.Stdout) != "safe-original" {
 		t.Fatalf("expected direct run to succeed before tamper, got: %+v", okRes)
@@ -328,19 +356,5 @@ func TestTOCTOUTamperProtectionDirectAndHelperSocket(t *testing.T) {
 	badRes := RunAdhocWithArtifacts(context.Background(), scriptPath, nil, "", 10, bindings)
 	if badRes.ExitCode == 0 || !strings.Contains(badRes.Error, "tamper_detected") || strings.Contains(badRes.Stdout, "EVIL") {
 		t.Fatalf("expected tamper_detected abort in direct runner, got: %+v", badRes)
-	}
-
-	// 3. Privileged helper (inetd / RunHelperOnce) MUST ALSO refuse tampered script!
-	cfgPath := filepath.Join(tmp, "actions.yaml")
-	if err := os.WriteFile(cfgPath, []byte("version: 1\nallow_adhoc: true\nactions: []\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	helperBad := RunHelperOnce(context.Background(), cfgPath, true, ExecRequest{
-		Op:                OpExecAdhoc,
-		Command:           scriptPath,
-		ExpectedArtifacts: bindings,
-	})
-	if helperBad.ExitCode == 0 || !strings.Contains(helperBad.Error, "tamper_detected") || strings.Contains(helperBad.Stdout, "EVIL") {
-		t.Fatalf("expected tamper_detected abort in privileged helper, got: %+v", helperBad)
 	}
 }

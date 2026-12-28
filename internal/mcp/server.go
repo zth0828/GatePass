@@ -17,7 +17,7 @@ import (
 const (
 	ProtocolVersion = "2024-11-05"
 	ServerName      = "gatepass"
-	ServerVersion   = "0.3.0"
+	ServerVersion   = "0.4.0"
 )
 
 // Backend is the read/submit/wait-only IPC interface consumed by the MCP server.

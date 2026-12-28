@@ -65,8 +65,42 @@ func EncodeUACNo() ([]byte, int) {
 }
 
 // EncodeNormalizedMouseClick encodes an absolute move + left-button click at normalized
-// coordinates normX, normY in [0.0, 1.0].
+// coordinates normX, normY in [0.0, 1.0] mapped strictly to the primary monitor
+// (matching CapturePNG / PrimaryRect without MOUSEEVENTF_VIRTUALDESK skew).
 func EncodeNormalizedMouseClick(normX, normY float64) ([]byte, int, error) {
+	return encodeMouseClick(normX, normY, false)
+}
+
+// EncodeRectMouseClick maps normalized coordinates (normX, normY) in [0.0, 1.0]
+// within target (e.g. PrimaryRect) into the full virtual desktop coordinate space
+// when virtual spans multiple monitors, or onto the primary monitor otherwise.
+func EncodeRectMouseClick(normX, normY float64, target, virtual Rect) ([]byte, int, error) {
+	if math.IsNaN(normX) || math.IsNaN(normY) || normX < 0 || normX > 1 || normY < 0 || normY > 1 {
+		return nil, 0, errors.New("secdesk: normalized click coordinates must be in [0.0, 1.0]")
+	}
+	tw, th := float64(target.Right-target.Left), float64(target.Bottom-target.Top)
+	vw, vh := float64(virtual.Right-virtual.Left), float64(virtual.Bottom-virtual.Top)
+	if tw <= 1 || th <= 1 || vw <= 1 || vh <= 1 || (target == virtual && target.Left == 0 && target.Top == 0) {
+		return encodeMouseClick(normX, normY, false)
+	}
+	px := float64(target.Left) + normX*(tw-1.0)
+	py := float64(target.Top) + normY*(th-1.0)
+	vx := clamp01((px - float64(virtual.Left)) / (vw - 1.0))
+	vy := clamp01((py - float64(virtual.Top)) / (vh - 1.0))
+	return encodeMouseClick(vx, vy, true)
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func encodeMouseClick(normX, normY float64, virtualDesk bool) ([]byte, int, error) {
 	if math.IsNaN(normX) || math.IsNaN(normY) || normX < 0 || normX > 1 || normY < 0 || normY > 1 {
 		return nil, 0, errors.New("secdesk: normalized click coordinates must be in [0.0, 1.0]")
 	}
@@ -85,7 +119,10 @@ func EncodeNormalizedMouseClick(normX, normY float64) ([]byte, int, error) {
 		binary.LittleEndian.PutUint32(e[20:], flags)
 	}
 
-	moveFlags := mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk
+	moveFlags := mouseEventMove | mouseEventAbsolute
+	if virtualDesk {
+		moveFlags |= mouseEventVirtualDesk
+	}
 	writeMouse(0, absX, absY, moveFlags)
 	writeMouse(1, absX, absY, moveFlags|mouseEventLeftDown)
 	writeMouse(2, absX, absY, moveFlags|mouseEventLeftUp)

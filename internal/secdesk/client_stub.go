@@ -21,8 +21,11 @@ func (c *Client) ExecAdhoc(ExecAdhocRequest) (ExecActionResponse, error) {
 func (c *Client) AddAction(AddActionRequest) (ExecActionResponse, error) {
 	return ExecActionResponse{}, ErrUnsupported
 }
+func (c *Client) MintChallenge([]byte) ([]byte, error) { return nil, ErrUnsupported }
+func (c *Client) ExecuteSigned([]byte) ([]byte, error) { return nil, ErrUnsupported }
 
-func RunService(string) error { return ErrUnsupported }
-func RunAgent() error         { return ErrUnsupported }
-func Install() error          { return ErrUnsupported }
-func Uninstall() error        { return ErrUnsupported }
+func RunService(string) error                              { return ErrUnsupported }
+func RunServiceWithHandler(string, SignedHandler) error    { return ErrUnsupported }
+func RunAgent() error                                      { return ErrUnsupported }
+func Install() error                                       { return ErrUnsupported }
+func Uninstall() error                                     { return ErrUnsupported }

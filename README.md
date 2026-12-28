@@ -1,32 +1,121 @@
-# GatePass v0.3.0
+# GatePass
 
-**零常驻后台的手机指纹（WebAuthn / Passkey）单次审批网关 + WYSIWYS 所见即所签 + TOCTOU SHA-256 防篡改 + 按需提权 / Windows UAC 安全桌面穿透 MCP Server（纯 Go，跨平台 macOS + Windows，运行于 Tailscale HTTPS）。**
+[![Version](https://img.shields.io/badge/version-v0.4.0-2563eb)](./CHANGELOG.md)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](./go.mod)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-334155)](#平台提权组件安装与验证)
+[![License](https://img.shields.io/badge/license-MIT-16a34a)](./LICENSE)
 
-当 AI Agent 需要执行高权限操作（预置白名单命令、一次性临时 `sudo`/普通命令、新增永久白名单规则，或点击 Windows UAC 安全桌面弹窗）时，AI **无法**自行审批或绕过；GatePass 按需拉起临时 HTTPS 审批网关并签发短期审批链接，将**操作意图（做什么 / 为什么）、精确 `argv` 参数以及关联脚本/安装包内容与 SHA-256 指纹**完整呈现在手机页面上。机主在手机按压原生指纹（WebAuthn `UserVerification=Required`）单次签名批准后，执行器在运行前一刻再次核验所有文件 SHA-256 与路径（防 TOCTOU 调包），并通过**零轮询事件通道**瞬时唤醒等待方（`gatepass wait` / `gatepass_wait_request` / `callback_url`），结案宽限期（默认 30s）后**自动优雅退出，恢复 0 常驻后台进程**。
+**零常驻后台的手机指纹（WebAuthn / Passkey）单次审批网关 + 根信任特权验签 + 隔离暂存防 TOCTOU + Windows UAC 安全桌面穿透 MCP Server（纯 Go，macOS + Windows，默认运行于 Tailscale HTTPS）。**
+
+> [核心价值](#与-computer-usegui-自动化协同工作) · [界面预览](#界面预览) · [v0.4.0 根信任架构](#v040-根信任安全架构) · [快速开始](#快速开始) · [MCP 工具](#接入-mcp-客户端与零轮询回调) · [平台安装](#平台提权组件安装与验证) · [其他组网方式](./docs/NETWORKING.md) · [变更日志](./CHANGELOG.md)
+
+当 AI Agent 需要执行高权限操作（预置白名单命令、一次性提权/普通命令、新增白名单规则，或确认 Windows UAC 安全桌面弹窗）时，AI **无法**自行审批或绕过。GatePass 按需拉起临时 HTTPS 审批网关，将**做什么（`summary`）、为什么（`reason`）、精确 `argv`、关联脚本/安装包内容与 SHA-256 指纹**完整呈现在手机页面上。机主按压手机指纹（WebAuthn `UserVerification=Required`）单次签名批准后，特权端（macOS `root` LaunchDaemon / Windows `LocalSystem` `GatePassSecDesk`）**独立重验签名并隔离暂存文件**，执行完即刻通过零轮询通道唤醒调用方，结案宽限期后**自动优雅退出，恢复 0 常驻后台进程**。
 
 ---
 
-## 核心安全架构（v0.3.0）
+## 与 Computer Use（GUI 自动化）协同工作
 
-### 1. WYSIWYS（所见即所签）与 Artifact Inspection
-- **强制意图披露**：所有提权审批 MCP 工具（`gatepass_request_action`、`gatepass_uac_request`、`gatepass_request_adhoc`、`gatepass_request_add_action`）均强制要求同时填写 `summary`（做什么）与 `reason`（为什么），并在手机审批页顶部高亮展示。
-- **自动关联文件快照**：创建审批请求时，`internal/artifact` 自动发现并快照关联文件（包括显式 `inspect_files`、目标可执行文件、路径参数及命令参数引用的常规文件，单请求最多 10 个文件，最大支持 512 MiB 全量哈希）。
-- **手机端可审阅代码与签名**：UTF-8 文本/脚本文件在建单瞬间截留不可变内存预览（最大 256 KiB），手机页支持展开逐行审阅；二进制/安装包（`.pkg` / `.msi` / `.exe` 等）展示完整 SHA-256 指纹、字节大小、权限及平台代码签名摘要（macOS `codesign`/`pkgutil`、Windows Authenticode）。
+普通的 Computer Use / 屏幕自动化 Agent 在遇到系统提权边界时存在两个根本问题：
 
-### 2. TOCTOU SHA-256 全链路防篡改
-- **密码学载荷绑定**：每次审批签名的 WebAuthn `challenge` 为 `SHA-256(request_id || "|" || canonical_payload || "|" || random_nonce)`，将 `action` / `uac` / `adhoc` / `add_action` 载荷以及全部 `artifact` 规范绑定（`path`、`resolved_path`、`sha256`、`size_bytes`）一次性密码学锁定。
-- **执行前二次复验（Pre-Execution Verify）**：无论是本地执行器、macOS Root LaunchDaemon Helper，还是 Windows `GatePassSecDesk` LocalSystem 服务，在真正启动子进程前一刻都会重新解析真实路径（防符号链接调包）并重新计算每个绑定文件的全量 SHA-256；若建单后发生任何修改、删除或替换，立即以 `tamper_detected` 中止执行并记录审计日志。
+1. **物理盲区**：Windows UAC 会切换到独立的 **`Winlogon` 安全桌面**，受 UIPI（用户界面特权隔离）保护，普通截图工具黑屏、普通键鼠注入无效。
+2. **安全盲区**：即使 GUI Agent 能看到 `sudo` 密码框或安装授权弹窗，也不应把系统管理员密码交给模型，更不能让 AI 无人值守盲点「允许」。
 
-### 3. 强制生物识别与权限物理隔离
-- **强制原生生物识别**：Passkey 注册与单次审批均强制 `UserVerification: required`，Android / iOS 必定唤起系统原生指纹或面容/锁屏验证。
-- **MCP 与审批面隔离**：`gatepass mcp` 连接的本地 IPC（Unix Socket `0600` + Bearer Token / Windows Loopback + Bearer Token）**仅暴露只读查询、提交与事件等待接口**，物理上不存在审批或 Passkey 注册端点。
-- **零常驻后台（On-Demand + Idle Auto-Exit）**：
-  - `gatepass_status` / `gatepass_list_actions` 在网关未运行时直接本地只读检查，**不启动任何后台进程**；
-  - 发起审批请求时自动通过文件锁（`serve.lock`）按需拉起 `gatepass serve --idle-timeout 2m --post-decision-grace 30s --ttl 5m`；
-  - 存在 `pending`/`approved`/`executing` 请求期间空闲计时器绝不触发；全部请求结案并留出 30s 给手机页拉取回执后，网关自动优雅退出并清理 `ipc.sock` / `ipc.token` / `admin.sock` / `serve.lock`。
-- **硬安全带 + 禁止 Shell 插值**：临时命令（`gatepass_request_adhoc`）与新增规则（`gatepass_request_add_action`）均严格使用绝对路径 + `argv` 数组直调 `exec.Command`（禁用 `sh`/`bash`/`cmd.exe`/`powershell` 等 Shell 解释器），内置硬安全带拦截 `rm -rf /`、`mkfs`、`dd of=/dev/disk*`、`shutdown`/`reboot` 等高危破坏性命令。
-- **SSRF 防护回调 + 禁止公网监听**：`gatepass serve` 严格禁止绑定 `0.0.0.0` / `::`；可选 `callback_url` 仅允许 loopback（`127.0.0.1` / `localhost`）或 Tailscale（`100.64.0.0/10` / `*.ts.net`）。
-- **防篡改脱敏审计链**：所有事件以 JSONL + SHA-256 哈希链写入 `~/.config/gatepass/audit.jsonl`（权限 `0600`），自动脱敏凭据/私钥/Token，可用 `gatepass audit-verify` 校验完整性。
+GatePass 与 Computer Use 形成互补的 **Human-in-the-Loop 闭环**：
+
+```mermaid
+flowchart LR
+    CU1["Computer Use<br/>普通桌面自动化"] -->|"遇到 UAC / 提权动作"| GP["GatePass MCP<br/>按需拉起 HTTPS 网关"]
+    GP -->|"Winlogon 实时截图 +<br/>意图 / argv / SHA-256"| Phone["机主手机浏览器<br/>Passkey 指纹单次签名"]
+    Phone -->|"WebAuthn 断言<br/>(UV=Required)"| Helper["根信任特权端<br/>macOS root / Win LocalSystem"]
+    Helper -->|"独立验签 + 隔离暂存<br/>执行 Alt+Y 或白名单命令"| Result["零轮询回执唤醒<br/>(wait / callback_url)"]
+    Result -->|"提权完成，回到普通桌面"| CU2["Computer Use<br/>继续后续 GUI 操作"]
+```
+
+- **普通步骤**继续交给 Computer Use；
+- **触及 UAC / `root` / `SYSTEM` 边界**时暂停，调用 `gatepass_uac_request` 或 `gatepass_request_action`；
+- **机主手机上亲眼确认截图、意图、参数与文件哈希**后指纹放行；
+- **特权端完成放行**后立即回执并自动退出网关，Computer Use 顺畅接续后续界面任务。
+
+---
+
+## 界面预览
+
+以下截图均来自真实 GatePass v0.4.0 前端模板与脱敏演示数据（`mac-studio.local` / `DESK-DEMO` / 合成 UAC 示意图，不含任何真实主机信息或个人桌面内容）：
+
+### macOS · `root` LaunchDaemon 按需提权
+
+<table>
+  <tr>
+    <th align="center">提权命令与脚本摘要</th>
+    <th align="center">手机端逐行脚本审阅</th>
+    <th align="center">指纹批准与执行回执</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="./docs/screenshots/mac-approve-command.png" alt="macOS root command approval" width="260" />
+    </td>
+    <td align="center">
+      <img src="./docs/screenshots/mac-script-viewer.png" alt="macOS script content viewer" width="260" />
+    </td>
+    <td align="center">
+      <img src="./docs/screenshots/mac-approve-receipt.png" alt="macOS approved execution receipt" width="260" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>高亮「做什么 / 为什么」、精确 <code>argv</code>、真实路径与 SHA-256 指纹。</sub></td>
+    <td align="center"><sub>展开查看不可变内存快照，完整核对将要以 <code>root</code> 执行的脚本内容。</sub></td>
+    <td align="center"><sub>单次指纹验签后完成隔离暂存与执行，回执立即呈现 <code>uid=0(root)</code> 输出。</sub></td>
+  </tr>
+</table>
+
+### Windows · `GatePassSecDesk` 与 `Winlogon` UAC 穿透
+
+<table>
+  <tr>
+    <th align="center">Windows 临时命令与脚本审阅</th>
+    <th align="center">Windows UAC 安全桌面审批</th>
+    <th align="center">TOCTOU 篡改拦截回执</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="./docs/screenshots/win-adhoc-script-review.png" alt="Windows ad-hoc script review" width="260" />
+    </td>
+    <td align="center">
+      <img src="./docs/screenshots/win-uac-approval.png" alt="Windows UAC approval" width="260" />
+    </td>
+    <td align="center">
+      <img src="./docs/screenshots/win-toctou-blocked.png" alt="TOCTOU blocked receipt" width="260" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>高亮「做什么 / 为什么」、精确 <code>argv</code>、锁定脚本 SHA-256 与「查看完整文件内容」按钮。</sub></td>
+    <td align="center"><sub>穿透 <code>Winlogon</code> 捕获合成演示弹窗，核对后再指纹放行 <code>Alt+Y</code> 或指定坐标点击。</sub></td>
+    <td align="center"><sub>签名后若文件被改动，特权端在执行前立即以 <code>tamper_detected</code>（9 ms）零执行中止。</sub></td>
+  </tr>
+</table>
+
+---
+
+## v0.4.0 根信任安全架构
+
+v0.4.0 将信任根从用户态 `gatepass serve` 彻底上移到特权端（macOS `root` / Windows `LocalSystem`）：
+
+1. **权威 `credentials.json` v2（根信任凭证）**
+   - 由管理员执行 `gatepass enroll --root` 写入系统只写路径（macOS: `/etc/gatepass/credentials.json`；Windows: `C:\ProgramData\GatePass\credentials.json`）。
+   - 内嵌权威 `rp_id` 与 `rp_origins`，防止用户态服务伪造来源或替换 Passkey 列表。
+2. **特权侧独立 WebAuthn 验签与协议 v2**
+   - Windows `GatePassSecDesk` 升级至协议 **`Version = 2`**：命名管道仅允许只读 `OpHello` / `OpState` / `OpGrab` 未鉴权；所有特权操作**必须**走 `OpMintChallenge (10)` → `OpExecuteSigned (11)`。
+   - **彻底禁用**旧版未鉴权写/执行操作码（`OpInput` / `OpSAS` / `OpInputSecure` / `OpExecAction` / `OpExecAdhoc` / `OpAddAction`），统一返回 `ErrUnauthenticatedOpDisabled`。
+   - 一次性 Challenge 经 OS 排他锁（Unix `flock` / Windows `LockFileEx`）原子持久化于仅特权账号可访问的 `state\` 目录，并发重放必败。
+3. **隔离暂存防 TOCTOU（`StageAndVerifyBindings`）**
+   - 特权端独立发现并哈希关联文件，签发 WebAuthn `challenge = SHA-256(request_id || "|" || challenge_id || "|" || payload_sha256 || "|" || nonce)`。
+   - 验签通过后，通过 Unix `O_NOFOLLOW` 或 Windows `FILE_SHARE_READ` + `FILE_FLAG_OPEN_REPARSE_POINT` 将绑定文件拷贝至仅特权账号可访问的 `staging\` 目录并二次核对全量 SHA-256，重写命令参数指向暂存副本后执行。任何修改、删除或符号链接调包均以 `tamper_detected` 中止。
+4. **安全默认值与兼容性**
+   - `configs/actions.example.yaml` 与 `scripts/install-windows.ps1` 生成的默认配置均设置 `allow_adhoc: false`、`allow_add_action: false`（按需显式开启）。
+   - **Android / OPPO Find X8 Ultra Passkey 兼容**：`HelperSigned` 流程完整透传 `allowCredentials[].transports`（如 `["hybrid", "internal"]`），并为旧版 helper 提供安全回退，避免部分机型报「未发现任何通行密钥」。
+   - **防篡改审计链 + 回调可靠性**：`audit.jsonl`（SHA-256 哈希链）支持 `gatepass audit-verify` 校验；`DeliverCallback` 纳入 `WaitGroup` 与 `IdleTracker`，确保异步回执投递完成后网关才优雅退出。
+   - **零常驻后台**：`gatepass_status` / `gatepass_list_actions` 0 进程只读；审批时通过 `serve.lock` 按需拉起，结案宽限期后自动退出。
+   - **SSRF 与监听红线**：严禁绑定 `0.0.0.0` / `::`；`callback_url` 仅允许 loopback 或 Tailscale（`100.64.0.0/10` / `fd7a:115c:a1e0::/48` / `*.ts.net`）；Windows 本地 IPC `dialLoopback` 严格校验 `127.0.0.1` / `::1`。
 
 ---
 
@@ -35,176 +124,149 @@
 ### 1. 编译单文件二进制
 
 ```bash
-# macOS / 当前平台
+# 当前平台
 go build -o ./gatepass ./cmd/gatepass
 
-# 交叉编译 Windows amd64
-GOOS=windows GOARCH=amd64 go build -o ./gatepass.exe ./cmd/gatepass
+# Windows amd64
+go build -o ./gatepass.exe ./cmd/gatepass
+
+# 在 Windows/Linux 上交叉验证 macOS 编译
+GOOS=darwin go build ./...
 ```
 
-### 2. 开启 Tailscale HTTPS（推荐，仅需一步）
+### 2. 开启 Tailscale HTTPS（默认推荐）
 
-如果 `tailscale status --json` 中 `CertDomains` 为空：
+在 [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns) 开启 **MagicDNS** 与 **HTTPS Certificates**。
 
-1. 打开 Tailscale 控制台：[https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns)
-2. 开启 **MagicDNS** 与 **HTTPS Certificates**。
-
-GatePass 支持 4 种 TLS 模式：
-
-| 模式 | 启动命令 | 说明 |
+| TLS 模式 | 启动命令 | 说明 |
 | --- | --- | --- |
-| `tailscale-cert`（默认） | `./gatepass serve` | 自动调用 `tailscale cert <your-host>.<your-tailnet>.ts.net` 签发并缓存证书至 `~/.config/gatepass/certs/`，绑定 Tailscale IPv4 |
-| `tailscale-serve` | `tailscale serve --bg https / http://127.0.0.1:8443`<br>`./gatepass serve --behind-tailscale-serve` | 由 `tailscale serve` 终结 443 HTTPS，GatePass 仅监听 `127.0.0.1:8443` |
-| `custom-tls` | `./gatepass serve --tls-cert cert.pem --tls-key key.pem --rp-id <your-host>.<your-tailnet>.ts.net` | 使用自定义 TLS 证书 |
-| `dev-local` | `./gatepass serve --dev-local` | 绑定 `127.0.0.1:8443`（`http://localhost:8443`），便于本机浏览器直接测试 WebAuthn |
+| `tailscale-cert`（默认） | `./gatepass serve` | 自动调用 `tailscale cert <host>.<tailnet>.ts.net` 签发证书，绑定 Tailscale IPv4 |
+| `tailscale-serve` | `tailscale serve --bg https / http://127.0.0.1:8443`<br>`./gatepass serve --behind-tailscale-serve` | 由 `tailscale serve` 终结 HTTPS，GatePass 仅监听 `127.0.0.1:8443` |
+| `custom-tls` | `./gatepass serve --tls-cert cert.pem --tls-key key.pem --rp-id <fqdn>` | 使用自定义可信 HTTPS 证书 |
+| `dev-local` | `./gatepass serve --dev-local` | 仅监听 `127.0.0.1:8443`（`http://localhost:8443`），用于本机调试 |
 
-### 3. 准备动作白名单与策略
+> 想使用 Headscale、ZeroTier/WireGuard + Caddy/Nginx 或 Cloudflare Tunnel？见 [docs/NETWORKING.md](./docs/NETWORKING.md)。
 
-```bash
-mkdir -p ~/.config/gatepass
-cp configs/actions.example.yaml ~/.config/gatepass/actions.yaml
-```
+### 3. 准备白名单配置
 
-`actions.yaml` 支持两条顶层策略开关：
-- `allow_adhoc: true`：允许通过手机指纹单次批准提权临时命令（`gatepass_request_adhoc`）；
-- `allow_add_action: true`：允许通过手机指纹批准向 `actions.yaml` 原子追加新规则并立即热加载（`gatepass_request_add_action`）。
+参考 [configs/actions.example.yaml](./configs/actions.example.yaml)（默认 `allow_adhoc: false`、`allow_add_action: false`）：
 
-> 生产提权请将白名单安装到 root / Administrator 只写的系统目录（macOS: `/etc/gatepass/actions.yaml`，Windows: `C:\ProgramData\GatePass\actions.yaml`）。
+- macOS 系统白名单：`/etc/gatepass/actions.yaml`
+- Windows 系统白名单：`C:\ProgramData\GatePass\actions.yaml`（由 `scripts\install-windows.ps1` 自动生成安全纯 Windows 模板）
+- 仅本机非提权体验：`~/.config/gatepass/actions.yaml`
 
-### 4. 绑定手机指纹（Passkey，无需手动常驻 `serve`）
-
-直接运行：
+### 4. 绑定手机指纹（Passkey）
 
 ```bash
+# 非提权用户级绑定（写入 ~/.config/gatepass/credentials.json）
 ./gatepass enroll
+
+# 生产根信任绑定（写入系统目录 credentials.json v2，含权威 rp_id / rp_origins）
+sudo ./gatepass enroll --root          # macOS
+.\gatepass.exe enroll --root           # Windows（管理员 PowerShell）
 ```
 
-`gatepass enroll` 会按需拉起临时审批网关（或在 `--standalone` 模式下启动一次性绑定服务）并打印 5 分钟有效 HTTPS 链接与终端二维码。用连入同一 Tailscale 网络的手机扫码并点击 **「绑定本机指纹 / Passkey」** 即可完成注册，完成后网关自动退出。
+用同一组网内的手机扫码打开链接并点击 **「绑定本机指纹 / Passkey」** 即可。
 
 ---
 
-## 接入 MCP 客户端与零轮询自动回调
+## 接入 MCP 客户端与零轮询回调
 
 GatePass 提供标准 MCP stdio JSON-RPC 2.0 Server（`gatepass mcp`），暴露 **8 个工具**：
 
 | 工具 | 进程行为 | 说明 |
 | --- | --- | --- |
-| `gatepass_status` | **0 后台进程** | 只读查询网关运行态（`gateway_running`、`gateway_mode`）、Tailscale URL、Passkey 数量与提权 Helper 状态 |
-| `gatepass_list_actions` | **0 后台进程** | 只读列出当前机器配置的白名单动作 |
-| `gatepass_request_action` | 按需拉起 | 提交预置白名单动作审批（必填 `summary` + `reason`，支持 `inspect_files`、`wait_seconds` 与 `callback_url`） |
-| `gatepass_uac_request` | 按需拉起 | Windows 专用：截取当前 `Winlogon`/UAC 安全桌面截图并提交手机指纹审批（`Alt+Y` 或归一化坐标点击） |
-| `gatepass_request_adhoc` | 按需拉起 | 提交一次性临时命令（`elevated: true/false`，强制绝对路径 + `argv`，支持 `inspect_files`，无 Shell + 硬安全带 + TOCTOU 复验） |
-| `gatepass_request_add_action` | 按需拉起 | 提议新增永久白名单规则（手机指纹批准后原子写入 `actions.yaml` 并热加载） |
-| `gatepass_check_request` | 不拉起 | 查询已提交请求的当前状态、绑定文件指纹与执行输出 |
-| `gatepass_wait_request` | 不拉起 | **事件驱动零轮询**阻塞等待请求结案（最长 600s） |
-
-接入示例（任意 MCP 客户端或 Orca）：
+| `gatepass_status` | **0 后台进程** | 只读查询网关态、Tailscale URL、Passkey 数、Helper 状态及 `actions_error` |
+| `gatepass_list_actions` | **0 后台进程** | 只读列出当前平台白名单动作 |
+| `gatepass_request_action` | 按需拉起 | 提交预置白名单动作审批（必填 `summary` + `reason`，支持 `inspect_files`、`wait_seconds`、`callback_url`） |
+| `gatepass_uac_request` | 按需拉起 | Windows 专用：截取 `Winlogon`/UAC 安全桌面截图并提交手机指纹审批（`Alt+Y` 或归一化点击） |
+| `gatepass_request_adhoc` | 按需拉起 | 一次性临时命令（绝对路径 + `argv`，无 Shell 插值 + 硬安全带 + TOCTOU 复验） |
+| `gatepass_request_add_action` | 按需拉起 | 提议新增永久白名单规则（审批后原子写入并热加载；需 `allow_add_action: true`） |
+| `gatepass_check_request` | 不拉起 | 查询请求状态、绑定文件指纹与执行输出 |
+| `gatepass_wait_request` | 不拉起 | **事件驱动零轮询**阻塞等待结案（最长 600s） |
 
 ```bash
-orca bot tools add gatepass --command /path/to/gatepass --args mcp
+# 接入示例（任意 MCP 客户端）
+gatepass mcp
+
+# CLI 零轮询等待结案（completed=0，其他终态/错误=1）
+gatepass wait <request_id> --timeout 5m
+
+# 校验审计日志哈希链完整性
+gatepass audit-verify
 ```
-
-### 事件驱动自动唤醒流程
-
-1. Agent 调用 `gatepass_request_action` / `gatepass_request_adhoc` / `gatepass_request_add_action` / `gatepass_uac_request`（提供清晰的 `summary` 与 `reason`，可选 `inspect_files`），获得 `request_id` 与 Tailscale HTTPS 审批链接并发送给机主；
-2. 同时运行零轮询等待命令：
-   ```bash
-   ./gatepass wait <request_id> --timeout 5m
-   ```
-   或调用 MCP 工具 `gatepass_wait_request`（亦可在提交时附带 `callback_url` 接收异步 JSON Webhook）；
-3. 机主在手机审阅操作意图、精确命令及文件内容/哈希后按压指纹批准；执行前完成 TOCTOU SHA-256 复验并执行，完成的**同一毫秒**后端关闭该请求的 `done` 通道，`gatepass wait` 立刻打印完整 JSON 回执并退出（`completed` 退出码 `0`，`denied`/`expired`/`failed` 退出码 `1`）；
-4. 结案 30 秒后，`gatepass serve` 自动优雅退出，主机恢复 **0 常驻后台进程**。
 
 ---
 
 ## 平台提权组件安装与验证
 
-### macOS（零常驻推荐模型）
-
-1. **日常审批网关（默认：0 常驻，无需安装任何 LaunchAgent）**
-   - 直接使用 `gatepass mcp` / `gatepass enroll` 即可自动按需拉起并在空闲/结案 30s 后自动退出。
-   - 如确有需求保持常驻网关，可选用非 `sudo` 用户级脚本 `bash scripts/install-gateway-macos.sh`（卸载：`bash scripts/install-gateway-macos.sh --uninstall`）。
-2. **按需提权 Root LaunchDaemon（仅需执行 `requires_helper: true` / `elevated: true` 动作时一次性 `sudo` 安装）**
+### macOS（零常驻 LaunchDaemon）
 
 ```bash
 go build -o ./gatepass ./cmd/gatepass
 sudo bash scripts/install-macos.sh ./gatepass ./configs/actions.example.yaml
+sudo ./gatepass enroll --root
 ```
 
-脚本会安装并配置：
-- `/usr/local/libexec/gatepass-helper`（`root:wheel 0755`）
-- `/etc/gatepass/actions.yaml`（`root:wheel 0644`，helper 严格校验 root 所有权与不可被非 root 写入）
-- `/Library/LaunchDaemons/com.gatepass.helper.plist`（通过 `launchd` `inetdCompatibility` Unix Socket `/var/run/gatepass-helper.sock` 按需拉起，执行完即退出，空闲 **0 常驻 root 进程**）
-- **内核级 Peer UID 鉴权**：自动绑定当前非 root 用户的 UID（可通过第 3 参数或 `GATEPASS_ALLOWED_UID` 指定），通过 `LOCAL_PEERCRED` 强制仅允许 `root (0)` 与授权用户 UID 连接提权 Socket。
+- 安装 `/usr/local/libexec/gatepass-helper`（`root:wheel 0755`）、`/etc/gatepass/actions.yaml` 与 `/Library/LaunchDaemons/com.gatepass.helper.plist`；
+- 通过 `launchd` `inetdCompatibility` Unix Socket `/var/run/gatepass-helper.sock` 按需拉起，执行完即退出，**空闲 0 常驻 root 进程**；
+- 内核级 `LOCAL_PEERCRED` 校验连接方 UID。
+- 若需常驻用户级网关（可选），见 `scripts/install-gateway-macos.sh`。
 
-验证 macOS LaunchDaemon 安装：
+### Windows（`GatePassSecDesk` + `Winlogon` UAC 安全桌面）
 
-```bash
-# 检查 socket 已由 launchd 创建且空闲时无常驻 helper 进程
-ls -la /var/run/gatepass-helper.sock
-pgrep -fl gatepass-helper || echo "0 idle helper processes"
-
-# 检查 helper 状态（应报告 helper_available: true）
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gatepass_status","arguments":{}}}\n' | ./gatepass mcp
-```
-
-### Windows（Winlogon / UAC 安全桌面穿透服务）
-
-以 **管理员身份** 运行 PowerShell：
+在 **管理员 PowerShell** 中运行：
 
 ```powershell
-# 1. 编译（或将交叉编译好的 gatepass.exe 拷贝至 Windows 主机）
+# 1. 编译
 go build -o .\gatepass.exe .\cmd\gatepass
 
-# 2. 安装并启动 GatePassSecDesk（LocalSystem 服务）与管理员只写白名单目录
+# 2. 使用语言无关 SID 先锁 ACL 再部署服务与安全默认配置
 .\scripts\install-windows.ps1 -BinaryPath .\gatepass.exe
+
+# 3. 绑定根信任 Passkey（写入 C:\ProgramData\GatePass\credentials.json）
+& "C:\Program Files\GatePass\gatepass.exe" enroll --root
 ```
 
-脚本会完成：
-- 将二进制复制到 `C:\Program Files\GatePass\gatepass.exe`；
-- 将白名单安装到 `C:\ProgramData\GatePass\actions.yaml` 并锁定 ACL（仅 `SYSTEM` 与 `Administrators` 可写，普通用户只读）；
-- 注册并启动 `GatePassSecDesk`（`LocalSystem` 服务），自动拉起控制台会话 `SYSTEM` Agent（`secdesk-agent`），通过 `WinSta0` + `OpenInputDesktop`/`SetThreadDesktop` 穿透 `Winlogon` 安全桌面。
+`scripts\install-windows.ps1` 会：
+- 使用语言无关 well-known SID（`*S-1-5-18` / `*S-1-5-32-544` / `*S-1-5-32-545`）**先建目录并锁定 ACL，再复制文件**，每条 `icacls` 与安装命令均校验 `$LASTEXITCODE`；
+- 为 `state\`、`staging\`、`certs\` 设置仅 `SYSTEM` + `Administrators` 访问的私有 ACL（**无 `Users` ACE**），防止挑战状态、暂存文件与 TLS 私钥被普通用户读取；
+- 生成纯 Windows、默认关闭 `allow_adhoc` / `allow_add_action` 的 `C:\ProgramData\GatePass\actions.yaml`（UTF-8 无 BOM）；
+- 注册并启动 `GatePassSecDesk`（`LocalSystem` 服务，协议 v2）。
 
-支持能力：
-- 实时识别 `Winlogon`（UAC / 锁屏）与 `Default` 桌面；
-- GDI `CreateDIBSection` + `StretchBlt` 实时截取 UAC 画面并嵌入手机审批页；
-- 手机指纹批准后，仅在确认当前仍处于安全桌面（`OpInputSecure`）时发送 `Alt+Y` 或点击指定归一化坐标；
-- 支持通过 `OpExecAction` / `OpExecAdhoc` / `OpAddAction` 执行白名单动作、临时提权命令与原子规则追加（执行前同样执行 TOCTOU SHA-256 校验）。
-
-#### Windows `secdesk` UAC 端到端验证步骤
+#### Windows 常用验证步骤
 
 ```powershell
-# 1. 确认 GatePassSecDesk 服务处于 Running 状态
+# 1. 确认服务运行与私有目录无 Users 权限
 Get-Service GatePassSecDesk
+icacls "C:\ProgramData\GatePass\state"
+icacls "C:\ProgramData\GatePass\staging"
+icacls "C:\ProgramData\GatePass\certs"
 
-# 2. 验证 MCP 状态查询可识别 Windows SecDesk 管道（\\.\pipe\GatePassSecDesk）
+# 2. 验证二进制版本与 0 常驻 MCP 识别 SecDesk
+.\gatepass.exe version
 '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gatepass_status","arguments":{}}}' | .\gatepass.exe mcp
 
-# 3. 绑定手机 Passkey（若尚未绑定）
-.\gatepass.exe enroll
+# 3. 启动网关并测试（例如触发一次无害 UAC 弹窗后调用 gatepass_uac_request）
+.\gatepass.exe serve --ttl 5m
 
-# 4. 触发任意 UAC 弹窗（例如以管理员运行一个安装程序或 `Start-Process cmd -Verb RunAs`）
-#    随后由 Agent 调用 MCP 工具 `gatepass_uac_request`（传入 mode="yes"、summary 与 reason）：
-#    - 手机打开审批链接即可看到实时 UAC 安全桌面截图与操作意图；
-#    - 按压手机指纹批准后，GatePassSecDesk 校验仍处于 Winlogon 安全桌面并发送 Alt+Y 自动通过 UAC。
-
-# 5. 如需卸载 Windows 服务（管理员 PowerShell）：
+# 4. 如需卸载 Windows 服务（保留日志与目录，需管理员）
 .\gatepass.exe secdesk-uninstall
 ```
 
 ---
 
-## 审计日志校验
+## 相关文档与脚本
 
-```bash
-./gatepass audit-verify
-```
-
-校验 `~/.config/gatepass/audit.jsonl` 的每条记录 SHA-256 哈希链是否连续完整、未被篡改。
+- 变更日志：[CHANGELOG.md](./CHANGELOG.md)
+- 其他组网方式（Headscale / ZeroTier / WireGuard / Cloudflare Tunnel）：[docs/NETWORKING.md](./docs/NETWORKING.md)
+- 默认配置模板：[configs/actions.example.yaml](./configs/actions.example.yaml)
+- 安装脚本：[scripts/install-windows.ps1](./scripts/install-windows.ps1) · [scripts/install-macos.sh](./scripts/install-macos.sh) · [scripts/install-gateway-macos.sh](./scripts/install-gateway-macos.sh)
+- 第三方声明与许可证：[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) · [LICENSE](./LICENSE)
 
 ---
 
 ## 许可证与致谢
 
 - 本项目采用 **MIT License** 开源，详见 [LICENSE](./LICENSE)。
-- Windows `internal/secdesk/` 安全桌面穿透架构与二进制帧协议参考并改编自 `yetone/alma`（MIT License），完整第三方许可证与声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+- Windows `internal/secdesk/` 安全桌面穿透架构与二进制帧协议参考并改编自 [yetone/alma](https://github.com/yetone/alma)（MIT License），详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

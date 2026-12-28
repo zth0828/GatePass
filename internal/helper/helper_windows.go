@@ -4,6 +4,8 @@ package helper
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,21 +23,29 @@ const (
 type HelperServerOptions struct {
 	SocketPath         string
 	ConfigPath         string
+	CredentialsPath    string
+	StateDir           string
+	StagingDir         string
 	IdleTimeout        time.Duration
 	AllowNonRootConfig bool
 	AllowedUID         *int
 }
 
-// RunHelperOnce executes an allowlisted action directly on Windows.
-func RunHelperOnce(ctx context.Context, configPath string, _ bool, req ExecRequest) approval.ExecutionResult {
+// RunHelperOnce rejects unauthenticated direct execution on Windows.
+func RunHelperOnce(_ context.Context, _ string, _ bool, _ ExecRequest) approval.ExecutionResult {
 	return approval.ExecutionResult{
 		ExitCode: 1,
-		Error:    "on Windows, use `gatepass secdesk-service` for privileged execution",
+		Error:    "on Windows, use `gatepass secdesk-service` with v0.4 signed OpMintChallenge/OpExecuteSigned",
 	}
 }
 
 // RunHelperInetd is only used on Unix/macOS LaunchDaemon socket activation.
 func RunHelperInetd(_ context.Context, _ string, _ bool, _ int) error {
+	return fmt.Errorf("inetd helper is not supported on Windows; use `gatepass secdesk-service`")
+}
+
+// RunHelperInetdWithVerifier is only used on Unix/macOS.
+func RunHelperInetdWithVerifier(_ context.Context, _ *PrivilegedVerifier, _ int) error {
 	return fmt.Errorf("inetd helper is not supported on Windows; use `gatepass secdesk-service`")
 }
 
@@ -55,72 +65,89 @@ func (e *DefaultExecutor) HelperAvailable() (bool, string) {
 	return false, "windows-secdesk-not-running"
 }
 
-func (e *DefaultExecutor) tryPrivilegedHelper(_ context.Context, req *approval.Request) (approval.ExecutionResult, bool) {
+// MintPrivilegedChallenge mints a helper-authoritative v0.4 WebAuthn challenge via GatePassSecDesk.
+func (e *DefaultExecutor) MintPrivilegedChallenge(_ context.Context, req MintChallengeRequest) (MintChallengeResponse, error) {
 	if e.SecDesk == nil {
 		e.SecDesk = secdesk.NewClient()
 	}
 	if !e.SecDesk.Available() {
-		return approval.ExecutionResult{}, false
+		return MintChallengeResponse{}, errors.New(helperInstallHint())
 	}
-	resp, err := e.SecDesk.ExecAction(secdesk.ExecActionRequest{
-		ActionID:          req.Payload.ActionID,
-		Args:              req.Payload.Args,
-		ExpectedArtifacts: req.Payload.Artifacts,
-	})
+	req.Op = OpMintChallenge
+	rawReq, err := json.Marshal(req)
 	if err != nil {
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("secdesk exec failed: %v", err)}, true
+		return MintChallengeResponse{}, err
 	}
-	return approval.ExecutionResult{
-		Stdout:     resp.Stdout,
-		Stderr:     resp.Stderr,
-		ExitCode:   resp.ExitCode,
-		Error:      resp.Error,
-		DurationMS: resp.DurationMS,
-	}, true
+	reply, err := e.SecDesk.MintChallenge(rawReq)
+	if err != nil {
+		return MintChallengeResponse{}, fmt.Errorf("secdesk mint_challenge failed: %w", err)
+	}
+	var resp MintChallengeResponse
+	if err := json.Unmarshal(reply, &resp); err != nil {
+		return MintChallengeResponse{}, fmt.Errorf("decode secdesk mint_challenge response: %w", err)
+	}
+	return resp, nil
 }
 
-func (e *DefaultExecutor) tryPrivilegedAdhoc(_ context.Context, req *approval.Request) (approval.ExecutionResult, bool) {
+// ExecutePrivilegedSigned forwards a signed WebAuthn assertion to GatePassSecDesk for verification and execution.
+func (e *DefaultExecutor) ExecutePrivilegedSigned(_ context.Context, req ExecuteSignedRequest) (ExecuteSignedResponse, error) {
 	if e.SecDesk == nil {
 		e.SecDesk = secdesk.NewClient()
 	}
 	if !e.SecDesk.Available() {
-		return approval.ExecutionResult{}, false
+		return ExecuteSignedResponse{}, errors.New(helperInstallHint())
 	}
-	resp, err := e.SecDesk.ExecAdhoc(secdesk.ExecAdhocRequest{
-		Command:           req.Payload.Command,
-		Argv:              req.Payload.Argv,
-		WorkingDir:        req.Payload.WorkingDir,
-		TimeoutSeconds:    req.Payload.TimeoutSeconds,
-		ExpectedArtifacts: req.Payload.Artifacts,
-	})
+	req.Op = OpExecuteSigned
+	rawReq, err := json.Marshal(req)
 	if err != nil {
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("secdesk adhoc exec failed: %v", err)}, true
+		return ExecuteSignedResponse{}, err
 	}
-	return approval.ExecutionResult{
-		Stdout:     resp.Stdout,
-		Stderr:     resp.Stderr,
-		ExitCode:   resp.ExitCode,
-		Error:      resp.Error,
-		DurationMS: resp.DurationMS,
-	}, true
+	reply, err := e.SecDesk.ExecuteSigned(rawReq)
+	if err != nil {
+		return ExecuteSignedResponse{}, fmt.Errorf("secdesk execute_signed failed: %w", err)
+	}
+	var resp ExecuteSignedResponse
+	if err := json.Unmarshal(reply, &resp); err != nil {
+		return ExecuteSignedResponse{}, fmt.Errorf("decode secdesk execute_signed response: %w", err)
+	}
+	return resp, nil
 }
 
-func (e *DefaultExecutor) tryPrivilegedAddAction(_ context.Context, spec config.ActionSpec) (approval.ExecutionResult, bool) {
+func (e *DefaultExecutor) tryPrivilegedHelper(_ context.Context, _ *approval.Request) (approval.ExecutionResult, bool) {
 	if e.SecDesk == nil {
 		e.SecDesk = secdesk.NewClient()
 	}
-	if !e.SecDesk.Available() {
-		return approval.ExecutionResult{}, false
+	if e.SecDesk.Available() {
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
 	}
-	resp, err := e.SecDesk.AddAction(secdesk.AddActionRequest{Action: spec})
-	if err != nil {
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("secdesk add_action failed: %v", err)}, true
+	return approval.ExecutionResult{}, false
+}
+
+func (e *DefaultExecutor) tryPrivilegedAdhoc(_ context.Context, _ *approval.Request) (approval.ExecutionResult, bool) {
+	if e.SecDesk == nil {
+		e.SecDesk = secdesk.NewClient()
 	}
-	return approval.ExecutionResult{
-		Stdout:     resp.Stdout,
-		Stderr:     resp.Stderr,
-		ExitCode:   resp.ExitCode,
-		Error:      resp.Error,
-		DurationMS: resp.DurationMS,
-	}, true
+	if e.SecDesk.Available() {
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
+	}
+	return approval.ExecutionResult{}, false
+}
+
+func (e *DefaultExecutor) tryPrivilegedAddAction(_ context.Context, _ config.ActionSpec) (approval.ExecutionResult, bool) {
+	if e.SecDesk == nil {
+		e.SecDesk = secdesk.NewClient()
+	}
+	if e.SecDesk.Available() {
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
+	}
+	return approval.ExecutionResult{}, false
 }

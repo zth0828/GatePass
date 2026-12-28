@@ -39,6 +39,7 @@ type StatusResponse struct {
 	HelperMode       string `json:"helper_mode"`
 	ActionsLoaded    int    `json:"actions_loaded"`
 	ActionsPath      string `json:"actions_path,omitempty"`
+	ActionsError     string `json:"actions_error,omitempty"`
 }
 
 // ActionSummary describes one allowlisted action (read-only).

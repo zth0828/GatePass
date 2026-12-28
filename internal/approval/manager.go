@@ -90,19 +90,25 @@ type ExecutionResult struct {
 
 // Request represents an ephemeral in-memory approval request.
 type Request struct {
-	ID                 string           `json:"id"`
-	ViewToken          string           `json:"-"` // never exposed in unauthenticated JSON
-	CallbackURL        string           `json:"-"` // never exposed to phone browser
-	Status             Status           `json:"status"`
-	Payload            ActionPayload    `json:"payload"`
-	CanonicalPayload   []byte           `json:"-"`
-	PayloadSHA256      string           `json:"payload_sha256"`
-	CreatedAt          time.Time        `json:"created_at"`
-	ExpiresAt          time.Time        `json:"expires_at"`
-	DecidedAt          *time.Time       `json:"decided_at,omitempty"`
-	ApprovedBy         string           `json:"approved_by,omitempty"`
-	CredentialIDPrefix string           `json:"credential_id_prefix,omitempty"`
-	DenyReason         string           `json:"deny_reason,omitempty"`
+	ID                 string              `json:"id"`
+	ViewToken          string              `json:"-"` // never exposed in unauthenticated JSON
+	CallbackURL        string              `json:"-"` // never exposed to phone browser
+	HelperSigned       bool                `json:"-"` // true when privileged helper owns WebAuthn challenge & execution
+	HelperChallengeID  string              `json:"-"`
+	HelperChallengeB64 string              `json:"-"`
+	HelperRPID              string              `json:"-"`
+	HelperAllowedCreds      []string            `json:"-"`
+	HelperAllowedTransports map[string][]string `json:"-"`
+	Status                  Status              `json:"status"`
+	Payload            ActionPayload       `json:"payload"`
+	CanonicalPayload   []byte              `json:"-"`
+	PayloadSHA256      string              `json:"payload_sha256"`
+	CreatedAt          time.Time           `json:"created_at"`
+	ExpiresAt          time.Time           `json:"expires_at"`
+	DecidedAt          *time.Time          `json:"decided_at,omitempty"`
+	ApprovedBy         string              `json:"approved_by,omitempty"`
+	CredentialIDPrefix string              `json:"credential_id_prefix,omitempty"`
+	DenyReason         string              `json:"deny_reason,omitempty"`
 	DesktopName        string              `json:"desktop_name,omitempty"`
 	HasScreenshot      bool                `json:"has_screenshot"`
 	ScreenshotPNG      []byte              `json:"-"`
@@ -115,27 +121,46 @@ type Request struct {
 
 // CreateParams holds inputs for creating a new pending approval request.
 type CreateParams struct {
-	Kind           string
-	ActionID       string
-	Title          string
-	Summary        string
-	Risk           string
-	Command        string
-	Argv           []string
-	Args           map[string]string
-	Elevated       bool
-	WorkingDir     string
-	TimeoutSeconds int
-	ProposedAction *config.ActionSpec
-	UACMode        string
-	UACX           *float64
-	UACY           *float64
-	Reason         string
-	Artifacts      []artifact.Snapshot
-	CallbackURL    string
-	DesktopName    string
-	ScreenshotPNG  []byte
-	TTL            time.Duration
+	RequestID            string
+	Kind                 string
+	ActionID             string
+	Title                string
+	Summary              string
+	Risk                 string
+	Command              string
+	Argv                 []string
+	Args                 map[string]string
+	Elevated             bool
+	WorkingDir           string
+	TimeoutSeconds       int
+	ProposedAction       *config.ActionSpec
+	UACMode              string
+	UACX                 *float64
+	UACY                 *float64
+	Reason               string
+	Artifacts            []artifact.Snapshot
+	CallbackURL          string
+	DesktopName          string
+	ScreenshotPNG        []byte
+	TTL                  time.Duration
+	HelperSigned         bool
+	HelperChallengeID    string
+	HelperChallengeB64   string
+	HelperRPID              string
+	HelperAllowedCreds      []string
+	HelperAllowedTransports map[string][]string
+	AuthoritativePayload    *ActionPayload
+	PayloadSHA256        string
+	ExpiresAt            *time.Time
+}
+
+// NewRequestID generates a cryptographically random request ID (req_<16-hex>).
+func NewRequestID() (string, error) {
+	idBytes := make([]byte, 8)
+	if _, err := rand.Read(idBytes); err != nil {
+		return "", err
+	}
+	return "req_" + hex.EncodeToString(idBytes), nil
 }
 
 // Manager holds ephemeral in-memory approval requests. All state is cleared on restart.
@@ -165,6 +190,13 @@ func NewManager(defaultTTL time.Duration) *Manager {
 		host:       host,
 		now:        time.Now,
 	}
+}
+
+// DefaultTTL returns the manager's configured default approval request TTL.
+func (m *Manager) DefaultTTL() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.defaultTTL
 }
 
 // SetClock overrides the clock for deterministic tests.
@@ -212,11 +244,14 @@ func (m *Manager) ActiveCount() int {
 
 // Create creates a new pending approval request with an immutable canonical payload.
 func (m *Manager) Create(p CreateParams) (*Request, error) {
-	idBytes := make([]byte, 8)
-	if _, err := rand.Read(idBytes); err != nil {
-		return nil, err
+	reqID := p.RequestID
+	if reqID == "" {
+		var err error
+		reqID, err = NewRequestID()
+		if err != nil {
+			return nil, err
+		}
 	}
-	reqID := "req_" + hex.EncodeToString(idBytes)
 
 	tokBytes := make([]byte, 24)
 	if _, err := rand.Read(tokBytes); err != nil {
@@ -256,27 +291,47 @@ func (m *Manager) Create(p CreateParams) (*Request, error) {
 		}
 	}
 
-	payload := ActionPayload{
-		RequestID:      reqID,
-		Kind:           p.Kind,
-		ActionID:       p.ActionID,
-		Title:          p.Title,
-		Summary:        p.Summary,
-		Risk:           p.Risk,
-		Command:        p.Command,
-		Argv:           argvCopy,
-		Args:           argsCopy,
-		Elevated:       p.Elevated,
-		WorkingDir:     p.WorkingDir,
-		TimeoutSeconds: p.TimeoutSeconds,
-		ProposedAction: proposedCopy,
-		UACMode:        p.UACMode,
-		UACX:           p.UACX,
-		UACY:           p.UACY,
-		Reason:         p.Reason,
-		Artifacts:      bindings,
-		Host:           m.host,
-		OS:             runtime.GOOS,
+	var payload ActionPayload
+	if p.AuthoritativePayload != nil {
+		payload = *p.AuthoritativePayload
+		payload.RequestID = reqID
+		if payload.Argv != nil {
+			payload.Argv = append([]string(nil), payload.Argv...)
+		}
+		if payload.Artifacts != nil {
+			payload.Artifacts = append([]artifact.Binding(nil), payload.Artifacts...)
+		}
+		if payload.Args != nil {
+			mCopy := make(map[string]string, len(payload.Args))
+			for k, v := range payload.Args {
+				mCopy[k] = v
+			}
+			payload.Args = mCopy
+		}
+		payload.ProposedAction = cloneActionSpec(payload.ProposedAction)
+	} else {
+		payload = ActionPayload{
+			RequestID:      reqID,
+			Kind:           p.Kind,
+			ActionID:       p.ActionID,
+			Title:          p.Title,
+			Summary:        p.Summary,
+			Risk:           p.Risk,
+			Command:        p.Command,
+			Argv:           argvCopy,
+			Args:           argsCopy,
+			Elevated:       p.Elevated,
+			WorkingDir:     p.WorkingDir,
+			TimeoutSeconds: p.TimeoutSeconds,
+			ProposedAction: proposedCopy,
+			UACMode:        p.UACMode,
+			UACX:           p.UACX,
+			UACY:           p.UACY,
+			Reason:         p.Reason,
+			Artifacts:      bindings,
+			Host:           m.host,
+			OS:             runtime.GOOS,
+		}
 	}
 	canon, err := payload.CanonicalBytes()
 	if err != nil {
@@ -284,24 +339,37 @@ func (m *Manager) Create(p CreateParams) (*Request, error) {
 	}
 	sum := sha256.Sum256(canon)
 	hashHex := hex.EncodeToString(sum[:])
+	if p.PayloadSHA256 != "" {
+		hashHex = p.PayloadSHA256
+	}
 
 	m.mu.Lock()
 	now := m.now().UTC()
+	expiresAt := now.Add(ttl)
+	if p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+		expiresAt = p.ExpiresAt.UTC()
+	}
 	req := &Request{
-		ID:               reqID,
-		ViewToken:        viewTok,
-		CallbackURL:      p.CallbackURL,
-		Status:           StatusPending,
-		Payload:          payload,
-		CanonicalPayload: canon,
-		PayloadSHA256:    hashHex,
-		CreatedAt:        now,
-		ExpiresAt:        now.Add(ttl),
-		DesktopName:      p.DesktopName,
-		HasScreenshot:    len(p.ScreenshotPNG) > 0,
-		ScreenshotPNG:    append([]byte(nil), p.ScreenshotPNG...),
-		Artifacts:        snapsCopy,
-		done:             make(chan struct{}),
+		ID:                 reqID,
+		ViewToken:          viewTok,
+		CallbackURL:        p.CallbackURL,
+		HelperSigned:       p.HelperSigned,
+		HelperChallengeID:  p.HelperChallengeID,
+		HelperChallengeB64: p.HelperChallengeB64,
+		HelperRPID:              p.HelperRPID,
+		HelperAllowedCreds:      append([]string(nil), p.HelperAllowedCreds...),
+		HelperAllowedTransports: cloneStringSliceMap(p.HelperAllowedTransports),
+		Status:                  StatusPending,
+		Payload:            payload,
+		CanonicalPayload:   canon,
+		PayloadSHA256:      hashHex,
+		CreatedAt:          now,
+		ExpiresAt:          expiresAt,
+		DesktopName:        p.DesktopName,
+		HasScreenshot:      len(p.ScreenshotPNG) > 0,
+		ScreenshotPNG:      append([]byte(nil), p.ScreenshotPNG...),
+		Artifacts:          snapsCopy,
+		done:               make(chan struct{}),
 	}
 	m.requests[reqID] = req
 	snap := cloneRequest(req)
@@ -699,10 +767,23 @@ func cloneActionSpec(spec *config.ActionSpec) *config.ActionSpec {
 	return &cp
 }
 
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = append([]string(nil), v...)
+	}
+	return dst
+}
+
 func cloneRequest(r *Request) *Request {
 	cp := *r
 	cp.done = nil
 	cp.doneClosed = false
+	cp.HelperAllowedCreds = append([]string(nil), r.HelperAllowedCreds...)
+	cp.HelperAllowedTransports = cloneStringSliceMap(r.HelperAllowedTransports)
 	cp.CanonicalPayload = append([]byte(nil), r.CanonicalPayload...)
 	cp.ScreenshotPNG = append([]byte(nil), r.ScreenshotPNG...)
 	cp.Artifacts = append([]artifact.Snapshot(nil), r.Artifacts...)

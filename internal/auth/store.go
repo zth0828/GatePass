@@ -23,8 +23,12 @@ type StoredCredential struct {
 	Credential webauthn.Credential `json:"credential"`
 }
 
-// CredentialFile is the on-disk JSON schema for credentials.json (mode 0600).
+// CredentialFile is the on-disk JSON schema for credentials.json.
+// Version 2 stores authoritative RPID and RPOrigins in root/SYSTEM-owned credentials.json.
 type CredentialFile struct {
+	Version     int                `json:"version,omitempty"`
+	RPID        string             `json:"rp_id,omitempty"`
+	RPOrigins   []string           `json:"rp_origins,omitempty"`
 	UserID      []byte             `json:"user_id"`
 	UserName    string             `json:"user_name"`
 	DisplayName string             `json:"display_name"`
@@ -44,11 +48,12 @@ func (u OwnerUser) WebAuthnName() string                       { return u.Name }
 func (u OwnerUser) WebAuthnDisplayName() string                { return u.DisplayName }
 func (u OwnerUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
 
-// Store manages persisted owner WebAuthn credentials with 0600 permissions.
+// Store manages persisted owner WebAuthn credentials with atomic persistence.
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	data CredentialFile
+	mu       sync.RWMutex
+	path     string
+	fileMode os.FileMode
+	data     CredentialFile
 }
 
 // NewStore loads or initializes a credential store at path.
@@ -56,7 +61,10 @@ func NewStore(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create credential store dir: %w", err)
 	}
-	s := &Store{path: path}
+	s := &Store{path: path, fileMode: 0o600}
+	if fi, err := os.Stat(path); err == nil {
+		s.fileMode = fi.Mode().Perm()
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -69,6 +77,7 @@ func NewStore(path string) (*Store, error) {
 				host = "gatepass-host"
 			}
 			s.data = CredentialFile{
+				Version:     2,
 				UserID:      uid,
 				UserName:    "owner@" + host,
 				DisplayName: "GatePass Owner (" + host + ")",
@@ -87,6 +96,49 @@ func NewStore(path string) (*Store, error) {
 		s.data.UserID = uid
 	}
 	return s, nil
+}
+
+// Path returns the filesystem path backing this credential store.
+func (s *Store) Path() string { return s.path }
+
+// SetFileMode sets the file permission mode used when atomically writing credentials.json.
+func (s *Store) SetFileMode(mode os.FileMode) {
+	s.mu.Lock()
+	s.fileMode = mode
+	s.mu.Unlock()
+}
+
+// RPID returns the authoritative WebAuthn Relying Party ID persisted in credentials.json.
+func (s *Store) RPID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.RPID
+}
+
+// RPOrigins returns a copy of the authoritative WebAuthn RP origins persisted in credentials.json.
+func (s *Store) RPOrigins() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.data.RPOrigins...)
+}
+
+// SetRPConfig updates the authoritative RPID and RPOrigins in memory (version 2).
+func (s *Store) SetRPConfig(rpID string, rpOrigins []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Version = 2
+	s.data.RPID = rpID
+	s.data.RPOrigins = append([]string(nil), rpOrigins...)
+}
+
+// SaveRPConfig updates and atomically persists the authoritative RPID and RPOrigins.
+func (s *Store) SaveRPConfig(rpID string, rpOrigins []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Version = 2
+	s.data.RPID = rpID
+	s.data.RPOrigins = append([]string(nil), rpOrigins...)
+	return s.saveLocked()
 }
 
 // Reload refreshes credentials from disk (useful if enrolled via standalone CLI).
@@ -177,18 +229,48 @@ func (s *Store) UpdateCredentialSignCount(credID []byte, signCount uint32, clone
 }
 
 func (s *Store) saveLocked() error {
+	if s.data.Version == 0 && (s.data.RPID != "" || len(s.data.RPOrigins) > 0) {
+		s.data.Version = 2
+	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	mode := s.fileMode
+	if mode == 0 {
+		mode = 0o600
+	}
+	dir := filepath.Dir(s.path)
+	tmpFile, err := os.CreateTemp(dir, ".credentials-*.json.tmp")
+	if err != nil {
+		return fmt.Errorf("create credentials temp file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("write credentials temp file: %w", err)
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod credentials temp file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync credentials temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close credentials temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
 		return fmt.Errorf("rename credentials file: %w", err)
 	}
+	cleanup = false
 	return nil
 }
 

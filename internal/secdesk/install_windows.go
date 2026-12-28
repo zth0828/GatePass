@@ -87,11 +87,13 @@ func Install() error {
 		}
 	}
 	defer s.Close()
-	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: time.Second},
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
-	}, 86400)
+	}, 86400); err != nil {
+		return fmt.Errorf("set recovery actions: %w", err)
+	}
 	allowSAS()
 	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return fmt.Errorf("start service: %w", err)
@@ -100,6 +102,8 @@ func Install() error {
 }
 
 // Uninstall stops and removes the GatePassSecDesk Windows service.
+// It intentionally preserves C:\Program Files\GatePass, C:\ProgramData\GatePass,
+// and SoftwareSASGeneration so audit logs and shared OS policies remain intact.
 func Uninstall() error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -151,18 +155,18 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	for i := 0; ; i++ {
@@ -171,6 +175,9 @@ func copyFile(src, dst string) error {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
 	}
 	return err
 }

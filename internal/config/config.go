@@ -88,16 +88,44 @@ func (p Paths) AdminTokenPath() string  { return filepath.Join(p.ConfigDir, "adm
 func (p Paths) ServeLockPath() string   { return filepath.Join(p.ConfigDir, "serve.lock") }
 func (p Paths) ServeLogPath() string    { return filepath.Join(p.ConfigDir, "serve.log") }
 
+func systemProgramDataDir() string {
+	pd := os.Getenv("ProgramData")
+	if pd == "" {
+		pd = `C:\ProgramData`
+	}
+	return filepath.Join(pd, "GatePass")
+}
+
 // SystemActionsFile returns the root/admin-owned system allowlist path for the current OS.
 func SystemActionsFile() string {
 	if runtime.GOOS == "windows" {
-		pd := os.Getenv("ProgramData")
-		if pd == "" {
-			pd = `C:\ProgramData`
-		}
-		return filepath.Join(pd, "GatePass", "actions.yaml")
+		return filepath.Join(systemProgramDataDir(), "actions.yaml")
 	}
 	return "/etc/gatepass/actions.yaml"
+}
+
+// SystemCredentialsFile returns the root/SYSTEM-owned authoritative WebAuthn credentials path.
+func SystemCredentialsFile() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(systemProgramDataDir(), "credentials.json")
+	}
+	return "/etc/gatepass/credentials.json"
+}
+
+// SystemHelperStateDir returns the root/SYSTEM-only helper state directory (challenges.json + lock).
+func SystemHelperStateDir() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(systemProgramDataDir(), "state")
+	}
+	return "/var/run/gatepass-helper"
+}
+
+// SystemStagingDir returns the root/SYSTEM-only anti-TOCTOU staging directory.
+func SystemStagingDir() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(systemProgramDataDir(), "staging")
+	}
+	return "/var/run/gatepass-helper/stage"
 }
 
 // ResolveActionsFile returns the first existing actions.yaml path in priority order:
@@ -308,8 +336,8 @@ func AppendActionAtomic(path string, spec ActionSpec) (*ActionsConfig, error) {
 	} else if errors.Is(err, os.ErrNotExist) {
 		cfg = &ActionsConfig{
 			Version:        1,
-			AllowAdhoc:     true,
-			AllowAddAction: true,
+			AllowAdhoc:     false,
+			AllowAddAction: false,
 		}
 	} else {
 		return nil, err
@@ -702,14 +730,24 @@ func checkPathConstraintsResolved(name, realPath string, spec ParamSpec) error {
 func checkPathConstraintsWithPrefixes(name, p string, prefixes, suffixes []string) error {
 	if len(prefixes) > 0 {
 		matched := false
+		cmpP := p
+		if runtime.GOOS == "windows" {
+			cmpP = strings.ToLower(p)
+		}
 		for _, pre := range prefixes {
 			normPre := filepath.Clean(pre)
+			cmpNormPre := normPre
+			cmpPre := pre
+			if runtime.GOOS == "windows" {
+				cmpNormPre = strings.ToLower(normPre)
+				cmpPre = strings.ToLower(pre)
+			}
 			if strings.HasSuffix(pre, "/") || strings.HasSuffix(pre, `\`) {
-				if strings.HasPrefix(p, normPre+string(filepath.Separator)) || strings.HasPrefix(p, pre) {
+				if strings.HasPrefix(cmpP, cmpNormPre+string(filepath.Separator)) || strings.HasPrefix(cmpP, cmpPre) {
 					matched = true
 					break
 				}
-			} else if p == normPre || strings.HasPrefix(p, normPre+string(filepath.Separator)) {
+			} else if cmpP == cmpNormPre || strings.HasPrefix(cmpP, cmpNormPre+string(filepath.Separator)) {
 				matched = true
 				break
 			}
@@ -746,6 +784,10 @@ func containsPathTraversal(p string) bool {
 
 func isAbsoluteCrossPlatform(p string) bool {
 	if filepath.IsAbs(p) {
+		return true
+	}
+	// Handle POSIX absolute paths (e.g. /usr/sbin/installer) when validating cross-platform configs on Windows.
+	if strings.HasPrefix(p, "/") {
 		return true
 	}
 	// Handle Windows drive paths (e.g. C:\Windows\...) when validating cross-platform configs on macOS/Linux.

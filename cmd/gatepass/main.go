@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -19,7 +20,6 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 	"github.com/zth0828/gatepass/internal/approval"
-	"github.com/zth0828/gatepass/internal/artifact"
 	"github.com/zth0828/gatepass/internal/audit"
 	"github.com/zth0828/gatepass/internal/auth"
 	"github.com/zth0828/gatepass/internal/config"
@@ -31,7 +31,7 @@ import (
 	"github.com/zth0828/gatepass/internal/web"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -91,7 +91,7 @@ Usage:
   gatepass serve [flags]            Start Phone Approval HTTPS server + local IPC (supports --idle-timeout)
   gatepass mcp                      Run MCP stdio JSON-RPC 2.0 server (0-process read-only, auto-spawns serve on demand)
   gatepass wait <id> [--timeout 5m] Event-driven zero-polling wait for approval request settlement
-  gatepass enroll [flags]           Generate a 5-min Passkey enrollment link + terminal QR code
+  gatepass enroll [--root] [flags]  Generate a 5-min Passkey enrollment link + QR (--root writes system credentials.json)
   gatepass helper [flags]           macOS/Unix on-demand privileged allowlist/ad-hoc helper
   gatepass secdesk-service [flags]  Windows LocalSystem secure-desktop (UAC) service
   gatepass secdesk-agent            Windows console-session SYSTEM agent (spawned by service)
@@ -191,8 +191,8 @@ func runServe(args []string) error {
 			return fmt.Errorf("load actions config %s: %w", actionsPath, err)
 		}
 	} else {
-		log.Printf("warning: no actions.yaml found (checked %s and %s); only status/UAC/ad-hoc available until configured", config.SystemActionsFile(), paths.ActionsFile())
-		actionsCfg = &config.ActionsConfig{Version: 1, AllowAdhoc: true, AllowAddAction: true}
+		log.Printf("warning: no actions.yaml found (checked %s and %s); allow_adhoc and allow_add_action default to false", config.SystemActionsFile(), paths.ActionsFile())
+		actionsCfg = &config.ActionsConfig{Version: 1, AllowAdhoc: false, AllowAddAction: false}
 	}
 
 	credStore, err := auth.NewStore(paths.CredentialsFile())
@@ -318,11 +318,12 @@ func runServe(args []string) error {
 	select {
 	case <-ctx.Done():
 		log.Printf("shutting down GatePass...")
-		shCtx, shCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shCancel()
 		_ = pubSrv.Shutdown(shCtx)
 		_ = mcpHTTPSrv.Shutdown(shCtx)
 		_ = adminHTTPSrv.Shutdown(shCtx)
+		_ = gw.WaitCallbacks(shCtx)
 		return nil
 	case err := <-errCh:
 		return err
@@ -414,6 +415,7 @@ func runEnroll(args []string) error {
 	tf := bindTLSFlags(fs)
 	ttlFlag := fs.Duration("ttl", time.Duration(config.DefaultEnrollTTL)*time.Second, "Enrollment token TTL")
 	standalone := fs.Bool("standalone", false, "Start an ephemeral enrollment server instead of using `gatepass serve`")
+	rootMode := fs.Bool("root", false, "Enroll passkey into root/SYSTEM-owned system credentials.json with authoritative rp_id and rp_origins")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -428,9 +430,15 @@ func runEnroll(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Try running or on-demand `gatepass serve` via separate Admin IPC first (unless --standalone or custom TLS flags set).
+	if *rootMode {
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			return errors.New("--root requires root privileges; run: sudo gatepass enroll --root")
+		}
+	}
+
+	// Try running or on-demand `gatepass serve` via separate Admin IPC first (unless --root, --standalone, or custom TLS flags set).
 	hasCustomTLSFlag := tf.mode != "" || tf.devLocal || tf.tsServe || tf.bindHost != "" || tf.certFile != "" || tf.keyFile != "" || tf.port != config.DefaultPort
-	if !*standalone {
+	if !*rootMode && !*standalone {
 		if adminClient, err := ipc.DialAdmin(paths); err == nil {
 			if resp, err := adminClient.CreateEnrollToken(ctx, *ttlFlag); err == nil {
 				printEnrollBanner(resp.EnrollURL, resp.ExpiresAt)
@@ -448,14 +456,36 @@ func runEnroll(args []string) error {
 		}
 	}
 
-	// Fallback: start ephemeral enrollment server until one passkey registers or TTL elapses.
-	ep, err := tf.resolve(ctx, paths.CertsDir())
+	// Fallback (and required path for --root): start ephemeral enrollment server until one passkey registers or TTL elapses.
+	certsDir := paths.CertsDir()
+	credsPath := paths.CredentialsFile()
+	if *rootMode {
+		credsPath = config.SystemCredentialsFile()
+		sysDir := filepath.Dir(credsPath)
+		if err := os.MkdirAll(sysDir, 0o755); err != nil {
+			return fmt.Errorf("create system config dir %s: %w", sysDir, err)
+		}
+		certsDir = filepath.Join(sysDir, "certs")
+		if err := os.MkdirAll(certsDir, 0o700); err != nil {
+			return fmt.Errorf("create system certs dir %s: %w", certsDir, err)
+		}
+	}
+
+	ep, err := tf.resolve(ctx, certsDir)
 	if err != nil {
 		return err
 	}
-	credStore, err := auth.NewStore(paths.CredentialsFile())
+	credStore, err := auth.NewStore(credsPath)
 	if err != nil {
 		return err
+	}
+	if *rootMode {
+		if runtime.GOOS != "windows" {
+			credStore.SetFileMode(0o644)
+		}
+		credStore.SetRPConfig(ep.RPID, []string{ep.RPOrigin})
+	} else {
+		credStore.SetRPConfig(ep.RPID, []string{ep.RPOrigin})
 	}
 	authSvc, err := auth.NewService(auth.Config{
 		RPID:          ep.RPID,
@@ -508,7 +538,12 @@ func runEnroll(args []string) error {
 		_ = srv.Shutdown(shCtx)
 	}()
 
-	fmt.Fprintf(os.Stdout, "Started ephemeral GatePass enrollment server on %s (%s)\n", ep.BindAddr, ep.Mode)
+	if *rootMode {
+		fmt.Fprintf(os.Stdout, "Started root-of-trust GatePass enrollment server on %s (%s)\n", ep.BindAddr, ep.Mode)
+		fmt.Fprintf(os.Stdout, "Authoritative RPID=%s Origin=%s Target=%s\n", ep.RPID, ep.RPOrigin, credsPath)
+	} else {
+		fmt.Fprintf(os.Stdout, "Started ephemeral GatePass enrollment server on %s (%s)\n", ep.BindAddr, ep.Mode)
+	}
 	printEnrollBanner(resp.EnrollURL, resp.ExpiresAt)
 	fmt.Fprintln(os.Stdout, "Waiting for phone Passkey enrollment (press Ctrl+C to cancel)...")
 
@@ -516,7 +551,7 @@ func runEnroll(args []string) error {
 	defer timer.Stop()
 	select {
 	case c := <-enrolledCh:
-		fmt.Fprintf(os.Stdout, "\nEnrolled passkey %q (prefix %s). Saved to %s\n", c.Label, auth.CredentialIDPrefix(c.Credential.ID), paths.CredentialsFile())
+		fmt.Fprintf(os.Stdout, "\nEnrolled passkey %q (prefix %s). Saved to %s\n", c.Label, auth.CredentialIDPrefix(c.Credential.ID), credsPath)
 		time.Sleep(300 * time.Millisecond)
 		return nil
 	case <-timer.C:
@@ -538,23 +573,36 @@ func printEnrollBanner(enrollURL string, expiresAt time.Time) {
 func runHelper(args []string) error {
 	fs := flag.NewFlagSet("helper", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.SystemActionsFile(), "Path to root-owned actions.yaml")
-	allowNonRoot := fs.Bool("allow-non-root-config", false, "Allow non-root actions.yaml (development/testing only)")
+	credsPath := fs.String("credentials", config.SystemCredentialsFile(), "Path to root-owned credentials.json")
+	stateDir := fs.String("state-dir", config.SystemHelperStateDir(), "Path to root-only helper challenge state directory")
+	stagingDir := fs.String("staging-dir", config.SystemStagingDir(), "Path to root-only anti-TOCTOU staging directory")
+	allowNonRoot := fs.Bool("allow-non-root-config", false, "Allow non-root actions.yaml/credentials.json (development/testing only)")
 	allowedUID := fs.Int("allowed-uid", -1, "Optional peer UID allowed to connect to helper socket in addition to root (-1 disables peer UID filtering)")
-	inetdMode := fs.Bool("inetd", false, "Run single request over stdin/stdout (LaunchDaemon socket activation)")
-	sockPath := fs.String("socket", "", "Serve on a Unix socket and auto-exit when idle")
+	inetdMode := fs.Bool("inetd", false, "Run single v0.4 signed request over stdin/stdout (LaunchDaemon socket activation)")
+	sockPath := fs.String("socket", "", "Serve v0.4 signed helper protocol on a Unix socket and auto-exit when idle")
 	idleTimeout := fs.Duration("idle-timeout", 30*time.Second, "Idle auto-exit timeout in --socket mode")
-	actionID := fs.String("action", "", "Single-shot allowlisted action ID (for sudo -n wrapper)")
-	argsJSON := fs.String("args-json", "{}", "JSON map of action parameters for --action")
-	artifactsJSON := fs.String("artifacts-json", "[]", "JSON array of expected artifact bindings for pre-execution TOCTOU check")
+	actionID := fs.String("action", "", "Removed in v0.4 (unauthenticated sudo -n bypass is disabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *actionID != "" {
+		return errors.New("unauthenticated `gatepass helper --action` bypass was removed in GatePass v0.4; use signed LaunchDaemon socket protocol (mint_challenge/execute_signed)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	verifier := helper.NewPrivilegedVerifier(helper.VerifierConfig{
+		ActionsPath:     *cfgPath,
+		CredentialsPath: *credsPath,
+		StateDir:        *stateDir,
+		StagingDir:      *stagingDir,
+		AllowNonRoot:    *allowNonRoot,
+	})
+
 	if *inetdMode {
-		return helper.RunHelperInetd(ctx, *cfgPath, *allowNonRoot, *allowedUID)
+		return helper.RunHelperInetdWithVerifier(ctx, verifier, *allowedUID)
 	}
 	if *sockPath != "" {
 		var uidPtr *int
@@ -565,44 +613,35 @@ func runHelper(args []string) error {
 		return helper.ServeHelperSocket(ctx, helper.HelperServerOptions{
 			SocketPath:         *sockPath,
 			ConfigPath:         *cfgPath,
+			CredentialsPath:    *credsPath,
+			StateDir:           *stateDir,
+			StagingDir:         *stagingDir,
 			IdleTimeout:        *idleTimeout,
 			AllowNonRootConfig: *allowNonRoot,
 			AllowedUID:         uidPtr,
 		})
 	}
-	if *actionID != "" {
-		var argMap map[string]string
-		if err := json.Unmarshal([]byte(*argsJSON), &argMap); err != nil {
-			return fmt.Errorf("invalid --args-json: %w", err)
-		}
-		var expectedArtifacts []artifact.Binding
-		if strings.TrimSpace(*artifactsJSON) != "" {
-			if err := json.Unmarshal([]byte(*artifactsJSON), &expectedArtifacts); err != nil {
-				return fmt.Errorf("invalid --artifacts-json: %w", err)
-			}
-		}
-		res := helper.RunHelperOnce(ctx, *cfgPath, *allowNonRoot, helper.ExecRequest{
-			Op:                helper.OpExecAction,
-			ActionID:          *actionID,
-			Args:              argMap,
-			ExpectedArtifacts: expectedArtifacts,
-		})
-		_ = json.NewEncoder(os.Stdout).Encode(res)
-		if res.ExitCode != 0 {
-			os.Exit(res.ExitCode)
-		}
-		return nil
-	}
-	return errors.New("specify one of --inetd, --socket <path>, or --action <id>")
+	return errors.New("specify one of --inetd or --socket <path>")
 }
 
 func runSecDeskService(args []string) error {
 	fs := flag.NewFlagSet("secdesk-service", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.SystemActionsFile(), "Path to admin-owned actions.yaml")
+	credsPath := fs.String("credentials", config.SystemCredentialsFile(), "Path to admin-owned credentials.json")
+	stateDir := fs.String("state-dir", config.SystemHelperStateDir(), "Path to SYSTEM-only helper state directory")
+	stagingDir := fs.String("staging-dir", config.SystemStagingDir(), "Path to SYSTEM-only anti-TOCTOU staging directory")
+	allowNonRoot := fs.Bool("allow-non-root-config", false, "Allow non-admin config files (development/testing only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return secdesk.RunService(*cfgPath)
+	verifier := helper.NewPrivilegedVerifier(helper.VerifierConfig{
+		ActionsPath:     *cfgPath,
+		CredentialsPath: *credsPath,
+		StateDir:        *stateDir,
+		StagingDir:      *stagingDir,
+		AllowNonRoot:    *allowNonRoot,
+	})
+	return secdesk.RunServiceWithHandler(*cfgPath, verifier)
 }
 
 func runAuditVerify() error {

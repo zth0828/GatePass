@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
 	"time"
@@ -50,16 +51,26 @@ func (b *OnDemandBackend) inspectLocalStatus(ctx context.Context) *ipc.StatusRes
 	actionsPath := config.ResolveActionsFile("", b.Paths)
 	var actionsCfg *config.ActionsConfig
 	actionsCount := 0
+	actionsErr := ""
 	if actionsPath != "" {
 		if loaded, err := config.LoadActions(actionsPath); err == nil {
 			actionsCfg = loaded
 			actionsCount = len(loaded.ForPlatform(runtime.GOOS))
+		} else {
+			actionsErr = err.Error()
+			log.Printf("gatepass status: failed to load actions config %s: %v", actionsPath, err)
 		}
 	}
 
 	passkeys := 0
 	if store, err := auth.NewStore(b.Paths.CredentialsFile()); err == nil {
 		passkeys = store.Count()
+	}
+	sysCreds := config.SystemCredentialsFile()
+	if _, err := os.Stat(sysCreds); err == nil {
+		if sysStore, err := auth.NewStore(sysCreds); err == nil && sysStore.Count() > passkeys {
+			passkeys = sysStore.Count()
+		}
 	}
 
 	execImpl := helper.NewDefaultExecutor(actionsPath, actionsCfg)
@@ -89,6 +100,7 @@ func (b *OnDemandBackend) inspectLocalStatus(ctx context.Context) *ipc.StatusRes
 		HelperMode:       helperMode,
 		ActionsLoaded:    actionsCount,
 		ActionsPath:      actionsPath,
+		ActionsError:     actionsErr,
 	}
 }
 

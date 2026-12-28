@@ -7,6 +7,7 @@
 package secdesk
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,8 @@ import (
 )
 
 // Version is the wire protocol version verified via OpHello.
-const Version = 1
+// Version 2 enforces v0.4 root-of-trust signed WebAuthn operations (OpMintChallenge / OpExecuteSigned).
+const Version = 2
 
 // PipeName is the GatePass Windows service Named Pipe.
 const PipeName = `\\.\pipe\GatePassSecDesk`
@@ -28,16 +30,63 @@ const ServiceName = "GatePassSecDesk"
 
 // Protocol opcodes.
 const (
-	OpHello       byte = 1 // -> u32 version, u32 console session
-	OpState       byte = 2 // -> u8 locked, u8 secure (input desktop != Default), string desktop
-	OpGrab        byte = 3 // i32 l,t,r,b, u32 w,h, u8 cursor -> u8 same, [w*h*4 BGRA top-down]
-	OpInput       byte = 4 // u32 n, u32 size, n*size bytes of INPUT -> -
-	OpSAS         byte = 5 // Ctrl+Alt+Del -> -
-	OpInputSecure byte = 6 // OpInput refused unless active input desktop is secure (e.g. Winlogon)
-	OpExecAction  byte = 7 // JSON ExecActionRequest -> JSON ExecActionResponse (allowlist-verified)
-	OpExecAdhoc   byte = 8 // JSON ExecAdhocRequest -> JSON ExecActionResponse (gated by allow_adhoc: true)
-	OpAddAction   byte = 9 // JSON AddActionRequest -> JSON ExecActionResponse (gated by allow_add_action: true)
+	OpHello         byte = 1  // -> u32 version, u32 console session
+	OpState         byte = 2  // -> u8 locked, u8 secure (input desktop != Default), string desktop
+	OpGrab          byte = 3  // i32 l,t,r,b, u32 w,h, u8 cursor -> u8 same, [w*h*4 BGRA top-down]
+	OpInput         byte = 4  // legacy unauthenticated input (REJECTED on Named Pipe in v0.4)
+	OpSAS           byte = 5  // legacy unauthenticated SAS (REJECTED on Named Pipe in v0.4)
+	OpInputSecure   byte = 6  // internal agent-only secure input (REJECTED on Named Pipe in v0.4)
+	OpExecAction    byte = 7  // legacy unauthenticated action (REJECTED on Named Pipe in v0.4)
+	OpExecAdhoc     byte = 8  // legacy unauthenticated adhoc (REJECTED on Named Pipe in v0.4)
+	OpAddAction     byte = 9  // legacy unauthenticated add_action (REJECTED on Named Pipe in v0.4)
+	OpMintChallenge byte = 10 // JSON MintChallengeRequest -> JSON MintChallengeResponse
+	OpExecuteSigned byte = 11 // JSON ExecuteSignedRequest -> JSON ExecuteSignedResponse
 )
+
+// ErrUnauthenticatedOpDisabled indicates a legacy unauthenticated write/exec opcode was rejected in v0.4.
+var ErrUnauthenticatedOpDisabled = errors.New("unauthenticated privileged op is disabled in GatePass v0.4; use OpMintChallenge/OpExecuteSigned")
+
+// SignedHandler processes v0.4 root-of-trust WebAuthn challenge minting and signed execution.
+type SignedHandler interface {
+	MintChallengeJSON(ctx context.Context, reqJSON []byte) ([]byte, error)
+	ExecuteSignedJSON(ctx context.Context, reqJSON []byte, execUAC func(mode string, x, y *float64) error) ([]byte, error)
+}
+
+// DispatchPipeOp enforces the GatePass v0.4 Named Pipe security boundary:
+//   - Only read-only OpHello, OpState, and OpGrab are permitted unauthenticated (for UAC preview capture).
+//   - Privileged operations MUST go through OpMintChallenge (10) -> OpExecuteSigned (11).
+//   - Legacy unauthenticated write/exec ops (OpInput, OpSAS, OpInputSecure, OpExecAction, OpExecAdhoc, OpAddAction)
+//     are strictly rejected.
+func DispatchPipeOp(
+	ctx context.Context,
+	op byte,
+	body []byte,
+	handler SignedHandler,
+	forwardReadOnly func(op byte, body []byte) ([]byte, error),
+	execUAC func(mode string, x, y *float64) error,
+) ([]byte, error) {
+	switch op {
+	case OpHello, OpState, OpGrab:
+		if forwardReadOnly == nil {
+			return nil, errors.New("secdesk: read-only forwarder not configured")
+		}
+		return forwardReadOnly(op, body)
+	case OpMintChallenge:
+		if handler == nil {
+			return nil, errors.New("secdesk: signed verifier not configured")
+		}
+		return handler.MintChallengeJSON(ctx, body)
+	case OpExecuteSigned:
+		if handler == nil {
+			return nil, errors.New("secdesk: signed verifier not configured")
+		}
+		return handler.ExecuteSignedJSON(ctx, body, execUAC)
+	case OpInput, OpSAS, OpInputSecure, OpExecAction, OpExecAdhoc, OpAddAction:
+		return nil, fmt.Errorf("%w (op=%d)", ErrUnauthenticatedOpDisabled, op)
+	default:
+		return nil, fmt.Errorf("secdesk: unknown op %d", op)
+	}
+}
 
 const (
 	statusOK  byte = 0

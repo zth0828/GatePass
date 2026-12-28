@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"time"
 
 	"github.com/zth0828/gatepass/internal/approval"
@@ -28,72 +27,108 @@ const (
 type HelperServerOptions struct {
 	SocketPath         string
 	ConfigPath         string
+	CredentialsPath    string
+	StateDir           string
+	StagingDir         string
 	IdleTimeout        time.Duration
 	AllowNonRootConfig bool
 	AllowedUID         *int // if non-nil, only peer UID 0 (root) or *AllowedUID may connect
 }
 
-// RunHelperOnce executes a single helper operation (exec_action, exec_adhoc, or add_action)
-// verified against the root-owned actions.yaml policy.
-func RunHelperOnce(ctx context.Context, configPath string, allowNonRoot bool, req ExecRequest) approval.ExecutionResult {
-	start := time.Now()
-	cfg, err := loadVerifiedHelperConfig(configPath, allowNonRoot)
-	if err != nil {
-		return approval.ExecutionResult{ExitCode: 1, Error: err.Error(), DurationMS: time.Since(start).Milliseconds()}
+// RunHelperOnce rejects legacy unauthenticated helper ops (exec_action, exec_adhoc, add_action)
+// in GatePass v0.4. Privileged operations MUST authenticate with WebAuthn via
+// PrivilegedVerifier (op: "mint_challenge" -> op: "execute_signed").
+func RunHelperOnce(_ context.Context, _ string, _ bool, req ExecRequest) approval.ExecutionResult {
+	op := req.Op
+	if op == "" {
+		op = OpExecAction
 	}
-	switch req.Op {
-	case "", OpExecAction:
-		return RunAllowlistedWithArtifacts(ctx, cfg, req.ActionID, req.Args, req.ExpectedArtifacts)
-	case OpExecAdhoc:
-		if !cfg.AllowAdhoc {
-			return approval.ExecutionResult{
-				ExitCode:   1,
-				Error:      "elevated ad-hoc commands are disabled in actions.yaml (set allow_adhoc: true)",
-				DurationMS: time.Since(start).Milliseconds(),
-			}
+	return approval.ExecutionResult{
+		ExitCode: 1,
+		Error:    fmt.Sprintf("%s (rejected op %q)", ErrUnauthenticatedHelperOpDisabled.Error(), op),
+	}
+}
+
+// HandleHelperRawJSON dispatches one v0.4 newline-delimited JSON helper request strictly to
+// OpMintChallenge or OpExecuteSigned. Any unauthenticated legacy op is rejected fail-closed.
+func HandleHelperRawJSON(ctx context.Context, verifier *PrivilegedVerifier, rawLine []byte) []byte {
+	var env struct {
+		Op string `json:"op"`
+	}
+	trimmed := bytes.TrimSpace(rawLine)
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		out, _ := json.Marshal(map[string]any{
+			"ok":        false,
+			"exit_code": 1,
+			"error":     "invalid helper request json",
+		})
+		return out
+	}
+
+	switch env.Op {
+	case OpMintChallenge:
+		var req MintChallengeRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			out, _ := json.Marshal(MintChallengeResponse{OK: false, Error: "invalid mint_challenge json: " + err.Error()})
+			return out
 		}
-		return RunAdhocWithArtifacts(ctx, req.Command, req.Argv, req.WorkingDir, req.TimeoutSeconds, req.ExpectedArtifacts)
-	case OpAddAction:
-		if !cfg.AllowAddAction {
-			return approval.ExecutionResult{
-				ExitCode:   1,
-				Error:      "adding new allowlist actions is disabled in actions.yaml (set allow_add_action: true)",
-				DurationMS: time.Since(start).Milliseconds(),
-			}
+		out, _ := json.Marshal(verifier.MintChallenge(ctx, req))
+		return out
+
+	case OpExecuteSigned:
+		var req ExecuteSignedRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			out, _ := json.Marshal(ExecuteSignedResponse{
+				OK:     false,
+				Error:  "invalid execute_signed json: " + err.Error(),
+				Result: approval.ExecutionResult{ExitCode: 1, Error: "invalid execute_signed json: " + err.Error()},
+			})
+			return out
 		}
-		if req.ProposedAction == nil {
-			return approval.ExecutionResult{ExitCode: 1, Error: "missing proposed_action", DurationMS: time.Since(start).Milliseconds()}
-		}
-		if _, err := config.AppendActionAtomic(configPath, *req.ProposedAction); err != nil {
-			return approval.ExecutionResult{ExitCode: 1, Error: err.Error(), DurationMS: time.Since(start).Milliseconds()}
-		}
-		return approval.ExecutionResult{
-			Stdout:     fmt.Sprintf("Added allowlist action %q to %s", req.ProposedAction.ID, configPath),
-			ExitCode:   0,
-			DurationMS: time.Since(start).Milliseconds(),
-		}
+		out, _ := json.Marshal(verifier.ExecuteSigned(ctx, req))
+		return out
+
 	default:
-		return approval.ExecutionResult{
-			ExitCode:   1,
-			Error:      fmt.Sprintf("unknown helper op %q", req.Op),
-			DurationMS: time.Since(start).Milliseconds(),
+		opName := env.Op
+		if opName == "" {
+			opName = OpExecAction
 		}
+		msg := fmt.Sprintf("%s (rejected op %q)", ErrUnauthenticatedHelperOpDisabled.Error(), opName)
+		out, _ := json.Marshal(map[string]any{
+			"ok":        false,
+			"exit_code": 1,
+			"error":     msg,
+			"result":    approval.ExecutionResult{ExitCode: 1, Error: msg},
+		})
+		return out
 	}
 }
 
-// RunHelperInetd reads one newline-delimited JSON ExecRequest from stdin, executes it
-// against the verified root-owned allowlist, and writes the JSON result to stdout.
+// RunHelperInetd reads one newline-delimited JSON v0.4 signed helper request from stdin,
+// processes it via PrivilegedVerifier, and writes the JSON response to stdout.
 // Used by macOS LaunchDaemon socket activation (inetdCompatibility) with zero persistent daemon.
-// When allowedUID >= 0, the kernel-authenticated peer UID of stdin (the accepted Unix socket)
-// must be 0 (root) or allowedUID.
+// When allowedUID >= 0, LOCAL_PEERCRED verifies peer UID is 0 or allowedUID as defense-in-depth.
 func RunHelperInetd(ctx context.Context, configPath string, allowNonRoot bool, allowedUID int) error {
-	return runHelperInetdIO(ctx, os.Stdin, os.Stdout, configPath, allowNonRoot, allowedUID)
+	v := NewPrivilegedVerifier(VerifierConfig{
+		ActionsPath:  configPath,
+		AllowNonRoot: allowNonRoot,
+	})
+	return runHelperInetdIO(ctx, os.Stdin, os.Stdout, v, allowedUID)
 }
 
-func runHelperInetdIO(ctx context.Context, in *os.File, out *os.File, configPath string, allowNonRoot bool, allowedUID int) error {
+// RunHelperInetdWithVerifier runs inetd mode using an explicit PrivilegedVerifier configuration.
+func RunHelperInetdWithVerifier(ctx context.Context, v *PrivilegedVerifier, allowedUID int) error {
+	return runHelperInetdIO(ctx, os.Stdin, os.Stdout, v, allowedUID)
+}
+
+func runHelperInetdIO(ctx context.Context, in *os.File, out *os.File, v *PrivilegedVerifier, allowedUID int) error {
 	if allowedUID >= 0 {
 		if err := verifyPeerUID(int(in.Fd()), allowedUID); err != nil {
-			raw, _ := json.Marshal(approval.ExecutionResult{ExitCode: 1, Error: err.Error()})
+			raw, _ := json.Marshal(map[string]any{
+				"ok":        false,
+				"exit_code": 1,
+				"error":     err.Error(),
+			})
 			_, _ = out.Write(append(raw, '\n'))
 			return err
 		}
@@ -102,15 +137,8 @@ func runHelperInetdIO(ctx context.Context, in *os.File, out *os.File, configPath
 	if err != nil && len(line) == 0 {
 		return err
 	}
-	var req ExecRequest
-	if err := json.Unmarshal(bytes.TrimSpace(line), &req); err != nil {
-		raw, _ := json.Marshal(approval.ExecutionResult{ExitCode: 1, Error: "invalid helper request json"})
-		_, _ = out.Write(append(raw, '\n'))
-		return nil
-	}
-	res := RunHelperOnce(ctx, configPath, allowNonRoot, req)
-	raw, _ := json.Marshal(res)
-	_, err = out.Write(append(raw, '\n'))
+	resp := HandleHelperRawJSON(ctx, v, line)
+	_, err = out.Write(append(resp, '\n'))
 	return err
 }
 
@@ -149,8 +177,8 @@ func verifyUnixConnPeerUID(conn net.Conn, allowedUID *int) error {
 	return peerErr
 }
 
-// ServeHelperSocket serves allowlisted actions over a Unix socket and exits automatically
-// once idle for IdleTimeout (zero persistent daemon when idle).
+// ServeHelperSocket serves v0.4 signed helper operations over a Unix socket and exits
+// automatically once idle for IdleTimeout (zero persistent daemon when idle).
 func ServeHelperSocket(ctx context.Context, opts HelperServerOptions) error {
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = config.SystemActionsFile()
@@ -167,6 +195,14 @@ func ServeHelperSocket(ctx context.Context, opts HelperServerOptions) error {
 		return err
 	}
 
+	verifier := NewPrivilegedVerifier(VerifierConfig{
+		ActionsPath:     opts.ConfigPath,
+		CredentialsPath: opts.CredentialsPath,
+		StateDir:        opts.StateDir,
+		StagingDir:      opts.StagingDir,
+		AllowNonRoot:    opts.AllowNonRootConfig,
+	})
+
 	_ = os.Remove(opts.SocketPath)
 	ln, err := net.Listen("unix", opts.SocketPath)
 	if err != nil {
@@ -176,13 +212,12 @@ func ServeHelperSocket(ctx context.Context, opts HelperServerOptions) error {
 		ln.Close()
 		_ = os.Remove(opts.SocketPath)
 	}()
-	// Restrict socket access to root/staff or owner; install-macos.sh sets proper group/perms.
 	_ = os.Chmod(opts.SocketPath, 0o660)
 
-	return serveUnixListener(ctx, ln.(*net.UnixListener), opts)
+	return serveUnixListener(ctx, ln.(*net.UnixListener), opts, verifier)
 }
 
-func serveUnixListener(ctx context.Context, ln *net.UnixListener, opts HelperServerOptions) error {
+func serveUnixListener(ctx context.Context, ln *net.UnixListener, opts HelperServerOptions, verifier *PrivilegedVerifier) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -192,7 +227,6 @@ func serveUnixListener(ctx context.Context, ln *net.UnixListener, opts HelperSer
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
-				// Idle auto-exit: zero persistent daemon when idle!
 				return nil
 			}
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
@@ -200,16 +234,20 @@ func serveUnixListener(ctx context.Context, ln *net.UnixListener, opts HelperSer
 			}
 			return err
 		}
-		handleHelperConn(ctx, conn, opts)
+		handleHelperConn(ctx, conn, opts, verifier)
 	}
 }
 
-func handleHelperConn(ctx context.Context, conn net.Conn, opts HelperServerOptions) {
+func handleHelperConn(ctx context.Context, conn net.Conn, opts HelperServerOptions, verifier *PrivilegedVerifier) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
 
 	if err := verifyUnixConnPeerUID(conn, opts.AllowedUID); err != nil {
-		_ = writeJSONLine(conn, approval.ExecutionResult{ExitCode: 1, Error: err.Error()})
+		_ = writeJSONLine(conn, map[string]any{
+			"ok":        false,
+			"exit_code": 1,
+			"error":     err.Error(),
+		})
 		return
 	}
 
@@ -217,13 +255,8 @@ func handleHelperConn(ctx context.Context, conn net.Conn, opts HelperServerOptio
 	if err != nil && len(line) == 0 {
 		return
 	}
-	var req ExecRequest
-	if err := json.Unmarshal(bytes.TrimSpace(line), &req); err != nil {
-		_ = writeJSONLine(conn, approval.ExecutionResult{ExitCode: 1, Error: "invalid helper request json"})
-		return
-	}
-	res := RunHelperOnce(ctx, opts.ConfigPath, opts.AllowNonRootConfig, req)
-	_ = writeJSONLine(conn, res)
+	resp := HandleHelperRawJSON(ctx, verifier, line)
+	_, _ = conn.Write(append(resp, '\n'))
 }
 
 func writeJSONLine(conn net.Conn, v any) error {
@@ -244,37 +277,68 @@ func loadVerifiedHelperConfig(path string, allowNonRoot bool) (*config.ActionsCo
 	return config.LoadActions(path)
 }
 
-// CallHelperSocket sends a single allowlisted action request to the on-demand helper Unix socket.
-func CallHelperSocket(ctx context.Context, socketPath string, req ExecRequest) (approval.ExecutionResult, error) {
+func callHelperSocketRaw(ctx context.Context, socketPath string, req any) ([]byte, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
-		return approval.ExecutionResult{}, err
+		return nil, err
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 	if writeErr := writeJSONLine(conn, req); writeErr != nil {
-		// Server may have rejected peer credentials immediately upon accept, written an
-		// error JSON response, and closed the socket before our write completed.
 		if line, rerr := bufio.NewReader(conn).ReadBytes('\n'); len(line) > 0 && (rerr == nil || len(bytes.TrimSpace(line)) > 0) {
-			var res approval.ExecutionResult
-			if json.Unmarshal(bytes.TrimSpace(line), &res) == nil && res.Error != "" {
-				return res, nil
-			}
+			return bytes.TrimSpace(line), nil
 		}
-		return approval.ExecutionResult{}, writeErr
+		return nil, writeErr
 	}
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if err != nil && len(line) == 0 {
+		return nil, err
+	}
+	return bytes.TrimSpace(line), nil
+}
+
+// CallHelperSocket sends a legacy ExecRequest over the Unix socket (rejected by v0.4 helper).
+func CallHelperSocket(ctx context.Context, socketPath string, req ExecRequest) (approval.ExecutionResult, error) {
+	raw, err := callHelperSocketRaw(ctx, socketPath, req)
+	if err != nil {
 		return approval.ExecutionResult{}, err
 	}
 	var res approval.ExecutionResult
-	if err := json.Unmarshal(bytes.TrimSpace(line), &res); err != nil {
+	if err := json.Unmarshal(raw, &res); err != nil {
 		return approval.ExecutionResult{}, err
 	}
 	return res, nil
+}
+
+// CallHelperMintChallenge requests a v0.4 WebAuthn challenge from the Unix privileged helper.
+func CallHelperMintChallenge(ctx context.Context, socketPath string, req MintChallengeRequest) (MintChallengeResponse, error) {
+	req.Op = OpMintChallenge
+	raw, err := callHelperSocketRaw(ctx, socketPath, req)
+	if err != nil {
+		return MintChallengeResponse{}, err
+	}
+	var resp MintChallengeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return MintChallengeResponse{}, fmt.Errorf("decode mint_challenge response: %w", err)
+	}
+	return resp, nil
+}
+
+// CallHelperExecuteSigned forwards a signed WebAuthn assertion to the Unix privileged helper.
+func CallHelperExecuteSigned(ctx context.Context, socketPath string, req ExecuteSignedRequest) (ExecuteSignedResponse, error) {
+	req.Op = OpExecuteSigned
+	raw, err := callHelperSocketRaw(ctx, socketPath, req)
+	if err != nil {
+		return ExecuteSignedResponse{}, err
+	}
+	var resp ExecuteSignedResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return ExecuteSignedResponse{}, fmt.Errorf("decode execute_signed response: %w", err)
+	}
+	return resp, nil
 }
 
 func socketAccessible(path string) bool {
@@ -288,85 +352,57 @@ func socketAccessible(path string) bool {
 	return unix.Access(path, unix.R_OK|unix.W_OK) == nil
 }
 
-// HelperAvailable reports whether the macOS LaunchDaemon socket or sudo helper is available.
+// HelperAvailable reports whether the macOS LaunchDaemon socket is available.
+// Note: the unauthenticated `sudo -n` bypass was removed in GatePass v0.4.
 func (e *DefaultExecutor) HelperAvailable() (bool, string) {
 	if socketAccessible(e.HelperSocket) {
 		return true, "launchd-socket:" + e.HelperSocket
 	}
-	if e.HelperBin != "" {
-		if _, err := os.Stat(e.HelperBin); err == nil {
-			return true, "sudo-helper:" + e.HelperBin
-		}
-	}
 	return false, "direct-unprivileged"
 }
 
-func (e *DefaultExecutor) tryPrivilegedHelper(ctx context.Context, req *approval.Request) (approval.ExecutionResult, bool) {
-	if socketAccessible(e.HelperSocket) {
-		res, err := CallHelperSocket(ctx, e.HelperSocket, ExecRequest{
-			Op:                OpExecAction,
-			ActionID:          req.Payload.ActionID,
-			Args:              req.Payload.Args,
-			ExpectedArtifacts: req.Payload.Artifacts,
-		})
-		if err == nil {
-			return res, true
-		}
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("helper socket error: %v", err)}, true
+// MintPrivilegedChallenge mints a helper-authoritative v0.4 WebAuthn challenge over the Unix socket.
+func (e *DefaultExecutor) MintPrivilegedChallenge(ctx context.Context, req MintChallengeRequest) (MintChallengeResponse, error) {
+	if !socketAccessible(e.HelperSocket) {
+		return MintChallengeResponse{}, errors.New(helperInstallHint())
 	}
-	if e.HelperBin != "" {
-		if _, err := os.Stat(e.HelperBin); err == nil {
-			argsJSON, _ := json.Marshal(req.Payload.Args)
-			cmdArgs := []string{"-n", e.HelperBin, "--action", req.Payload.ActionID, "--args-json", string(argsJSON)}
-			if len(req.Payload.Artifacts) > 0 {
-				artJSON, _ := json.Marshal(req.Payload.Artifacts)
-				cmdArgs = append(cmdArgs, "--artifacts-json", string(artJSON))
-			}
-			cmd := exec.CommandContext(ctx, "sudo", cmdArgs...)
-			out, err := cmd.Output()
-			if len(out) > 0 {
-				var res approval.ExecutionResult
-				if json.Unmarshal(bytes.TrimSpace(out), &res) == nil {
-					return res, true
-				}
-			}
-			if err != nil {
-				return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("sudo helper failed: %v", err)}, true
-			}
-		}
+	return CallHelperMintChallenge(ctx, e.HelperSocket, req)
+}
+
+// ExecutePrivilegedSigned forwards a signed WebAuthn assertion over the Unix socket for execution.
+func (e *DefaultExecutor) ExecutePrivilegedSigned(ctx context.Context, req ExecuteSignedRequest) (ExecuteSignedResponse, error) {
+	if !socketAccessible(e.HelperSocket) {
+		return ExecuteSignedResponse{}, errors.New(helperInstallHint())
+	}
+	return CallHelperExecuteSigned(ctx, e.HelperSocket, req)
+}
+
+func (e *DefaultExecutor) tryPrivilegedHelper(_ context.Context, _ *approval.Request) (approval.ExecutionResult, bool) {
+	if socketAccessible(e.HelperSocket) {
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
 	}
 	return approval.ExecutionResult{}, false
 }
 
-func (e *DefaultExecutor) tryPrivilegedAdhoc(ctx context.Context, req *approval.Request) (approval.ExecutionResult, bool) {
+func (e *DefaultExecutor) tryPrivilegedAdhoc(_ context.Context, _ *approval.Request) (approval.ExecutionResult, bool) {
 	if socketAccessible(e.HelperSocket) {
-		res, err := CallHelperSocket(ctx, e.HelperSocket, ExecRequest{
-			Op:                OpExecAdhoc,
-			Command:           req.Payload.Command,
-			Argv:              req.Payload.Argv,
-			WorkingDir:        req.Payload.WorkingDir,
-			TimeoutSeconds:    req.Payload.TimeoutSeconds,
-			ExpectedArtifacts: req.Payload.Artifacts,
-		})
-		if err == nil {
-			return res, true
-		}
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("helper socket error: %v", err)}, true
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
 	}
 	return approval.ExecutionResult{}, false
 }
 
-func (e *DefaultExecutor) tryPrivilegedAddAction(ctx context.Context, spec config.ActionSpec) (approval.ExecutionResult, bool) {
+func (e *DefaultExecutor) tryPrivilegedAddAction(_ context.Context, _ config.ActionSpec) (approval.ExecutionResult, bool) {
 	if socketAccessible(e.HelperSocket) {
-		specCopy := spec
-		res, err := CallHelperSocket(ctx, e.HelperSocket, ExecRequest{
-			Op:             OpAddAction,
-			ProposedAction: &specCopy,
-		})
-		if err == nil {
-			return res, true
-		}
-		return approval.ExecutionResult{ExitCode: 1, Error: fmt.Sprintf("helper socket error: %v", err)}, true
+		return approval.ExecutionResult{
+			ExitCode: 1,
+			Error:    ErrUnauthenticatedHelperOpDisabled.Error(),
+		}, true
 	}
 	return approval.ExecutionResult{}, false
 }

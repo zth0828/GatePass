@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1081,5 +1082,423 @@ actions:
 		if !strings.Contains(uacHTML, want) {
 			t.Fatalf("uac approval HTML missing %q", want)
 		}
+	}
+}
+
+func TestCallbackWaitGroupBlocksIdleShutdown(t *testing.T) {
+	callbackFinished := make(chan struct{}, 1)
+	cbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(220 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+		select {
+		case callbackFinished <- struct{}{}:
+		default:
+		}
+	}))
+	defer cbSrv.Close()
+
+	shutdownCh := make(chan struct{}, 1)
+	mgr := approval.NewManager(90 * time.Second)
+	idle := NewIdleTracker(
+		5*time.Second,
+		80*time.Millisecond, // shorter than the 220ms callback!
+		func() int { return mgr.ActiveCount() },
+		func() {
+			select {
+			case shutdownCh <- struct{}{}:
+			default:
+			}
+		},
+	)
+	idle.Start()
+	defer idle.Stop()
+
+	tmp := t.TempDir()
+	store, _ := auth.NewStore(filepath.Join(tmp, "credentials.json"))
+	authSvc, _ := auth.NewService(auth.Config{RPID: "localhost", RPOrigins: []string{"http://localhost:8443"}}, store)
+	actionsCfg, _ := config.ParseActions([]byte(`
+version: 1
+actions:
+  - id: cb_idle_check
+    title: "Callback Idle Check"
+    platform: any
+    risk: low
+    command: /usr/bin/true
+`))
+	gw, err := NewGateway(GatewayConfig{
+		PublicBaseURL: "http://localhost:8443",
+		TLSMode:       "dev-local",
+		GatewayMode:   "on-demand",
+		RPID:          "localhost",
+		Actions:       actionsCfg,
+		Auth:          authSvc,
+		Approvals:     mgr,
+		Executor:      &fakeExecutor{},
+		Idle:          idle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqResp, err := gw.SubmitAction(context.Background(), ipc.SubmitActionRequest{
+		ActionID:    "cb_idle_check",
+		Summary:     "Test callback WaitGroup idle safety",
+		Reason:      "Ensure idle tracker waits for DeliverCallback",
+		CallbackURL: cbSrv.URL + "/cb",
+	})
+	if err != nil {
+		t.Fatalf("SubmitAction: %v", err)
+	}
+	if _, err := gw.Approvals.Deny(reqResp.RequestID, "denied to trigger callback"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-shutdownCh:
+		t.Fatal("IdleTracker shut down BEFORE in-flight DeliverCallback finished!")
+	case <-callbackFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for callback delivery")
+	}
+
+	if err := gw.WaitCallbacks(context.Background()); err != nil {
+		t.Fatalf("WaitCallbacks: %v", err)
+	}
+
+	select {
+	case <-shutdownCh:
+	case <-time.After(time.Second):
+		t.Fatal("IdleTracker did not shut down after callback completed and grace period elapsed")
+	}
+}
+
+func TestGatewayV04SignedHelperEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix helper socket integration test runs on unix")
+	}
+	echoPath, err := exec.LookPath("echo")
+	if err != nil {
+		t.Skip("echo not found")
+	}
+
+	tmp := t.TempDir()
+	actionsPath := filepath.Join(tmp, "actions.yaml")
+	credsPath := filepath.Join(tmp, "credentials.json")
+	stateDir := filepath.Join(tmp, "state")
+	stagingDir := filepath.Join(tmp, "stage")
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+
+	scriptPath := filepath.Join(tmp, "privileged_job.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho helper-signed-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(actionsPath, []byte(`
+version: 1
+allow_adhoc: true
+allow_add_action: false
+actions:
+  - id: run_priv_script
+    title: "Run Privileged Script"
+    platform: any
+    risk: high
+    requires_helper: true
+    command: `+echoPath+`
+    fixed_args: ["helper-arg", "${target}"]
+    params:
+      target:
+        type: path
+        required: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actionsCfg, err := config.LoadActions(actionsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start httptest server first to get authoritative origin
+	var gw *Gateway
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gw.Handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	rpID := "localhost"
+	origin := "http://localhost:" + u.Port()
+
+	// Enroll passkey into v2 helper-owned credentials.json (authoritative rp_id + rp_origins)
+	credStore, err := auth.NewStore(credsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credStore.SetRPConfig(rpID, []string{origin})
+	authSvc, err := auth.NewService(auth.Config{RPID: rpID, RPOrigins: []string{origin}}, credStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start real Unix socket helper speaking v0.4 signed-only protocol!
+	sockDir, err := os.MkdirTemp("", "gp-v04-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "helper.sock")
+
+	helperCtx, helperCancel := context.WithCancel(context.Background())
+	defer helperCancel()
+	helperDone := make(chan error, 1)
+	go func() {
+		helperDone <- helper.ServeHelperSocket(helperCtx, helper.HelperServerOptions{
+			SocketPath:         sockPath,
+			ConfigPath:         actionsPath,
+			CredentialsPath:    credsPath,
+			StateDir:           stateDir,
+			StagingDir:         stagingDir,
+			IdleTimeout:        10 * time.Second,
+			AllowNonRootConfig: true,
+		})
+	}()
+	for i := 0; i < 50; i++ {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Slow webhook server to test IdleTracker + WaitGroup callback safety
+	callbackFinished := make(chan struct{}, 1)
+	cbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(220 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+		select {
+		case callbackFinished <- struct{}{}:
+		default:
+		}
+	}))
+	defer cbSrv.Close()
+
+	shutdownCh := make(chan struct{}, 1)
+	mgr := approval.NewManager(90 * time.Second)
+	idle := NewIdleTracker(
+		5*time.Second,
+		80*time.Millisecond, // shorter than the 220ms callback!
+		func() int { return mgr.ActiveCount() },
+		func() {
+			select {
+			case shutdownCh <- struct{}{}:
+			default:
+			}
+		},
+	)
+	idle.Start()
+	defer idle.Stop()
+
+	auditLog, err := audit.NewLogger(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execImpl := helper.NewDefaultExecutor(actionsPath, actionsCfg)
+	execImpl.HelperSocket = sockPath
+
+	gw, err = NewGateway(GatewayConfig{
+		PublicBaseURL: origin,
+		TLSMode:       "dev-local",
+		GatewayMode:   "on-demand",
+		RPID:          rpID,
+		ActionsPath:   actionsPath,
+		Actions:       actionsCfg,
+		Auth:          authSvc,
+		Approvals:     mgr,
+		Executor:      execImpl,
+		Audit:         auditLog,
+		Idle:          idle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enroll passkey via Gateway (writes v2 credentials.json shared with helper)
+	et, err := gw.CreateEnrollToken(context.Background(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBegin, err := http.Post(srv.URL+"/api/enroll/"+et.Token+"/begin", "application/json", bytes.NewReader([]byte(`{"label":"V04 Phone"}`)))
+	if err != nil || rBegin.StatusCode != http.StatusOK {
+		t.Fatalf("enroll begin: %v", err)
+	}
+	var regOpts struct {
+		PublicKey struct{ Challenge string } `json:"publicKey"`
+	}
+	_ = json.NewDecoder(rBegin.Body).Decode(&regOpts)
+	rBegin.Body.Close()
+
+	dev := newTestAuthDevice(t, rpID, origin)
+	rFin, err := http.Post(srv.URL+"/api/enroll/"+et.Token+"/finish", "application/json", bytes.NewReader(dev.regPayload(regOpts.PublicKey.Challenge)))
+	if err != nil || rFin.StatusCode != http.StatusOK {
+		t.Fatalf("enroll finish: status=%d err=%v", rFin.StatusCode, err)
+	}
+	rFin.Body.Close()
+
+	// Submit privileged action -> Gateway calls helper MintChallenge!
+	reqResp, err := gw.SubmitAction(context.Background(), ipc.SubmitActionRequest{
+		ActionID:    "run_priv_script",
+		Args:        map[string]string{"target": scriptPath},
+		Summary:     "Run privileged action over v0.4 signed helper",
+		Reason:      "Verify root-of-trust gateway flow and callback idle safety",
+		CallbackURL: cbSrv.URL + "/cb",
+	})
+	if err != nil {
+		t.Fatalf("SubmitAction (v0.4 helper): %v", err)
+	}
+	parsed, _ := url.Parse(reqResp.ApprovalURL)
+	vt := parsed.Query().Get("t")
+
+	// /begin serves helper-minted challenge
+	bRes, err := http.Post(srv.URL+"/api/approve/"+reqResp.RequestID+"/begin?t="+url.QueryEscape(vt), "application/json", nil)
+	if err != nil || bRes.StatusCode != http.StatusOK {
+		t.Fatalf("approve begin failed: status=%v err=%v", bRes, err)
+	}
+	var aOpts struct {
+		PublicKey struct{ Challenge string } `json:"publicKey"`
+	}
+	_ = json.NewDecoder(bRes.Body).Decode(&aOpts)
+	bRes.Body.Close()
+
+	// /finish forwards raw WebAuthn assertion to helper ExecuteSigned!
+	fRes, err := http.Post(srv.URL+"/api/approve/"+reqResp.RequestID+"/finish?t="+url.QueryEscape(vt), "application/json", bytes.NewReader(dev.assertPayload(t, aOpts.PublicKey.Challenge)))
+	if err != nil || fRes.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(fRes.Body)
+		fRes.Body.Close()
+		t.Fatalf("approve finish failed: status=%d body=%s err=%v", fRes.StatusCode, string(body), err)
+	}
+	var doneReq approval.Request
+	_ = json.NewDecoder(fRes.Body).Decode(&doneReq)
+	fRes.Body.Close()
+
+	if doneReq.Status != approval.StatusCompleted || doneReq.Result == nil || !strings.Contains(doneReq.Result.Stdout, "helper-arg") {
+		t.Fatalf("unexpected v0.4 completed result: %+v", doneReq)
+	}
+	// Verify the path passed to echo was the STAGED path (inside stagingDir), NOT the original user-writable scriptPath!
+	if !strings.Contains(doneReq.Result.Stdout, stagingDir) {
+		t.Fatalf("expected helper to execute with staged path inside %s, got stdout=%q", stagingDir, doneReq.Result.Stdout)
+	}
+
+	// Verify IdleTracker did NOT fire shutdown BEFORE the 220ms callback completed (even though grace=80ms)!
+	select {
+	case <-shutdownCh:
+		t.Fatal("IdleTracker shut down BEFORE in-flight DeliverCallback finished!")
+	case <-callbackFinished:
+		// Good! Callback finished before idle shutdown.
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for callback delivery")
+	}
+
+	if err := gw.WaitCallbacks(context.Background()); err != nil {
+		t.Fatalf("WaitCallbacks: %v", err)
+	}
+
+	// Now after callback finished, grace window should fire cleanly.
+	select {
+	case <-shutdownCh:
+	case <-time.After(time.Second):
+		t.Fatal("IdleTracker did not shut down after callback completed and grace period elapsed")
+	}
+
+	helperCancel()
+	<-helperDone
+}
+
+func TestHandleApproveBeginHelperSignedTransportsAndFallback(t *testing.T) {
+	mgr := approval.NewManager(5 * time.Minute)
+	gw, err := NewGateway(GatewayConfig{
+		PublicBaseURL: "https://host.example.ts.net:8443",
+		TLSMode:       "tailscale-cert",
+		RPID:          "host.example.ts.net",
+		Approvals:     mgr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gw.Handler())
+	defer srv.Close()
+
+	cidB64 := base64.RawURLEncoding.EncodeToString([]byte("test-passkey-id-bytes"))
+	chgB64 := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+
+	cases := []struct {
+		name           string
+		transports     map[string][]string
+		wantTransports []string
+	}{
+		{
+			name:           "helper_provided_transports_preserved",
+			transports:     map[string][]string{cidB64: {"hybrid", "internal"}},
+			wantTransports: []string{"hybrid", "internal"},
+		},
+		{
+			name:           "missing_transports_fallback_hybrid_internal",
+			transports:     nil,
+			wantTransports: []string{"hybrid", "internal"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := mgr.Create(approval.CreateParams{
+				Kind:                    "uac",
+				ActionID:                "uac_yes",
+				Title:                   "UAC test",
+				Summary:                 "test",
+				Reason:                  "test",
+				HelperSigned:            true,
+				HelperChallengeID:       "chg_test_" + tc.name,
+				HelperChallengeB64:      chgB64,
+				HelperRPID:              "host.example.ts.net",
+				HelperAllowedCreds:      []string{cidB64},
+				HelperAllowedTransports: tc.transports,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := http.Post(srv.URL+"/api/approve/"+created.ID+"/begin?t="+url.QueryEscape(created.ViewToken), "application/json", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(res.Body)
+				t.Fatalf("status=%d body=%s", res.StatusCode, string(body))
+			}
+			var got struct {
+				PublicKey struct {
+					AllowCredentials []struct {
+						Type       string   `json:"type"`
+						ID         string   `json:"id"`
+						Transports []string `json:"transports"`
+					} `json:"allowCredentials"`
+				} `json:"publicKey"`
+			}
+			if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.PublicKey.AllowCredentials) != 1 {
+				t.Fatalf("expected 1 allowCredential, got %+v", got.PublicKey.AllowCredentials)
+			}
+			ac := got.PublicKey.AllowCredentials[0]
+			if ac.Type != "public-key" || ac.ID != cidB64 {
+				t.Fatalf("unexpected allowCredential: %+v", ac)
+			}
+			if len(ac.Transports) != len(tc.wantTransports) {
+				t.Fatalf("transports mismatch: got %v want %v", ac.Transports, tc.wantTransports)
+			}
+			for i := range tc.wantTransports {
+				if ac.Transports[i] != tc.wantTransports[i] {
+					t.Fatalf("transports[%d]: got %q want %q", i, ac.Transports[i], tc.wantTransports[i])
+				}
+			}
+		})
 	}
 }

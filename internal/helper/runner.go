@@ -3,8 +3,11 @@ package helper
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -21,6 +24,12 @@ const (
 	OpExecAdhoc  = "exec_adhoc"
 	OpAddAction  = "add_action"
 )
+
+const maxCommandOutputBytes = 16 * 1024
+
+// ErrUnauthenticatedHelperOpDisabled is returned when a caller attempts to invoke legacy
+// unauthenticated exec_action, exec_adhoc, or add_action ops on the privileged helper in v0.4.
+var ErrUnauthenticatedHelperOpDisabled = errors.New("unauthenticated privileged helper op is disabled in GatePass v0.4; use signed mint_challenge/execute_signed")
 
 // ExecRequest is the wire payload sent to an on-demand privileged helper.
 type ExecRequest struct {
@@ -41,6 +50,13 @@ type Executor interface {
 	Execute(ctx context.Context, req *approval.Request) approval.ExecutionResult
 	HelperAvailable() (bool, string)
 	CaptureUACScreenshot(ctx context.Context) (png []byte, desktop string, secure bool, err error)
+}
+
+// SignedExecutor is an optional v0.4 interface implemented by privileged executors that
+// delegate WebAuthn challenge minting and signed execution to a root/SYSTEM helper.
+type SignedExecutor interface {
+	MintPrivilegedChallenge(ctx context.Context, req MintChallengeRequest) (MintChallengeResponse, error)
+	ExecutePrivilegedSigned(ctx context.Context, req ExecuteSignedRequest) (ExecuteSignedResponse, error)
 }
 
 // DefaultExecutor executes allowlisted actions, ad-hoc commands, allowlist additions,
@@ -129,12 +145,26 @@ func RunAllowlistedWithArtifacts(ctx context.Context, cfg *config.ActionsConfig,
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}
-	if err := artifact.VerifyBindings(expectedArtifacts); err != nil {
-		return approval.ExecutionResult{
-			ExitCode:   1,
-			Error:      err.Error(),
-			DurationMS: time.Since(start).Milliseconds(),
+	if len(expectedArtifacts) > 0 {
+		stageRoot, err := os.MkdirTemp("", "gp-local-stage-*")
+		if err != nil {
+			return approval.ExecutionResult{
+				ExitCode:   1,
+				Error:      fmt.Sprintf("%v: create local stage dir: %v", artifact.ErrTamperDetected, err),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
 		}
+		defer os.RemoveAll(stageRoot)
+		staged, err := artifact.StageAndVerifyBindingsWithWorkDir(stageRoot, randomStageID(), expectedArtifacts, spec.Command, argv, spec.WorkingDir)
+		if err != nil {
+			return approval.ExecutionResult{
+				ExitCode:   1,
+				Error:      err.Error(),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		defer staged.Cleanup()
+		return runCommandDirect(ctx, staged.Command, staged.Argv, spec.WorkingDir, spec.TimeoutSeconds, start)
 	}
 
 	return runCommandDirect(ctx, spec.Command, argv, spec.WorkingDir, spec.TimeoutSeconds, start)
@@ -147,7 +177,7 @@ func RunAdhoc(ctx context.Context, command string, argv []string, workingDir str
 }
 
 // RunAdhocWithArtifacts validates a one-time ad-hoc command, re-verifies all bound artifact
-// SHA-256 digests immediately before execution (anti-TOCTOU), and executes directly without a shell.
+// SHA-256 digests immediately before execution (anti-TOCTOU staging), and executes directly without a shell.
 func RunAdhocWithArtifacts(ctx context.Context, command string, argv []string, workingDir string, timeoutSeconds int, expectedArtifacts []artifact.Binding) approval.ExecutionResult {
 	start := time.Now()
 	if err := config.ValidateAdhocCommand(command, argv, workingDir); err != nil {
@@ -157,14 +187,63 @@ func RunAdhocWithArtifacts(ctx context.Context, command string, argv []string, w
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}
-	if err := artifact.VerifyBindings(expectedArtifacts); err != nil {
-		return approval.ExecutionResult{
-			ExitCode:   1,
-			Error:      err.Error(),
-			DurationMS: time.Since(start).Milliseconds(),
+	if len(expectedArtifacts) > 0 {
+		stageRoot, err := os.MkdirTemp("", "gp-local-stage-*")
+		if err != nil {
+			return approval.ExecutionResult{
+				ExitCode:   1,
+				Error:      fmt.Sprintf("%v: create local stage dir: %v", artifact.ErrTamperDetected, err),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
 		}
+		defer os.RemoveAll(stageRoot)
+		staged, err := artifact.StageAndVerifyBindingsWithWorkDir(stageRoot, randomStageID(), expectedArtifacts, command, argv, workingDir)
+		if err != nil {
+			return approval.ExecutionResult{
+				ExitCode:   1,
+				Error:      err.Error(),
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		defer staged.Cleanup()
+		return runCommandDirect(ctx, staged.Command, staged.Argv, workingDir, timeoutSeconds, start)
 	}
 	return runCommandDirect(ctx, command, argv, workingDir, timeoutSeconds, start)
+}
+
+func randomStageID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "local_" + hex.EncodeToString(b)
+}
+
+type limitedOutputBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remain := b.limit - b.buf.Len()
+	if remain > 0 {
+		if len(p) > remain {
+			p = p[:remain]
+			b.truncated = true
+		}
+		_, _ = b.buf.Write(p)
+	} else if origLen > 0 {
+		b.truncated = true
+	}
+	return origLen, nil
+}
+
+func (b *limitedOutputBuffer) String() string {
+	s := secdesk.DecodeOutput(b.buf.Bytes())
+	if b.truncated {
+		return s + "\n...(output truncated)"
+	}
+	return s
 }
 
 func runCommandDirect(ctx context.Context, command string, argv []string, workingDir string, timeoutSeconds int, start time.Time) approval.ExecutionResult {
@@ -179,14 +258,15 @@ func runCommandDirect(ctx context.Context, command string, argv []string, workin
 	if workingDir != "" {
 		cmd.Dir = workingDir
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedOutputBuffer{limit: maxCommandOutputBytes}
+	stderr := &limitedOutputBuffer{limit: maxCommandOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 
 	res := approval.ExecutionResult{
-		Stdout:     truncateOutput(stdout.String(), 16*1024),
-		Stderr:     truncateOutput(stderr.String(), 16*1024),
+		Stdout:     stdout.String(),
+		Stderr:     stderr.String(),
 		DurationMS: time.Since(start).Milliseconds(),
 	}
 	if runErr != nil {
@@ -199,13 +279,6 @@ func runCommandDirect(ctx context.Context, command string, argv []string, workin
 		}
 	}
 	return res
-}
-
-func truncateOutput(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	return s[:maxBytes] + "\n...(output truncated)"
 }
 
 // Execute runs an approved request (action, uac, adhoc, or add_action).

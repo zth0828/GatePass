@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -29,7 +31,7 @@ import (
 	"github.com/zth0828/gatepass/internal/ipc"
 )
 
-const assetVersion = "0.3.0"
+const assetVersion = "0.4.0"
 
 // Gateway coordinates the Phone Approval Web UI, WebAuthn verification,
 // ephemeral approval state machine, allowlisted/ad-hoc execution, webhook
@@ -48,10 +50,12 @@ type Gateway struct {
 	Idle          *IdleTracker
 	OnEnrolled    func(*auth.StoredCredential) // optional hook for standalone `gatepass enroll`
 
-	actionsMu   sync.RWMutex
-	actions     *config.ActionsConfig
-	enrollTmpl  *template.Template
-	approveTmpl *template.Template
+	actionsMu         sync.RWMutex
+	actions           *config.ActionsConfig
+	callbacksWG       sync.WaitGroup
+	inFlightCallbacks atomic.Int64
+	enrollTmpl        *template.Template
+	approveTmpl       *template.Template
 }
 
 // GatewayConfig supplies dependencies to NewGateway.
@@ -116,6 +120,10 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 		defExec.OnActionsReloaded = g.SetActions
 	}
 
+	if g.Idle != nil {
+		g.Idle.AddActiveCounter(g.InFlightCallbacks)
+	}
+
 	if g.Approvals != nil {
 		if g.Audit != nil {
 			g.Approvals.SetOnExpire(func(req *approval.Request) {
@@ -134,21 +142,54 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 			}
 		})
 		g.Approvals.SetOnSettle(func(req *approval.Request) {
-			if g.Idle != nil {
-				g.Idle.NotifySettled()
-			}
 			if req != nil && req.CallbackURL != "" {
 				resp := g.toIPCResponse(req, false)
 				cbURL := req.CallbackURL
+				g.inFlightCallbacks.Add(1)
+				g.callbacksWG.Add(1)
+				if g.Idle != nil {
+					g.Idle.NotifyActivity()
+				}
 				go func() {
+					defer func() {
+						g.inFlightCallbacks.Add(-1)
+						g.callbacksWG.Done()
+						if g.Idle != nil {
+							g.Idle.NotifySettled()
+						}
+					}()
 					if err := DeliverCallback(context.Background(), cbURL, resp); err != nil {
 						log.Printf("gatepass callback delivery to %s failed for %s: %v", cbURL, req.ID, err)
 					}
 				}()
+				return
+			}
+			if g.Idle != nil {
+				g.Idle.NotifySettled()
 			}
 		})
 	}
 	return g, nil
+}
+
+// InFlightCallbacks returns the number of webhook callback deliveries currently in flight.
+func (g *Gateway) InFlightCallbacks() int {
+	return int(g.inFlightCallbacks.Load())
+}
+
+// WaitCallbacks blocks until all in-flight webhook callback deliveries finish or ctx is cancelled.
+func (g *Gateway) WaitCallbacks(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		g.callbacksWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // SetActions atomically replaces the live in-memory action allowlist (used on hot-reload).
@@ -582,6 +623,55 @@ func (g *Gateway) handleApproveBegin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, approval.ErrExpired.Error())
 		return
 	}
+
+	if req.HelperSigned {
+		chBytes, err := base64.RawURLEncoding.DecodeString(req.HelperChallengeB64)
+		if err != nil || len(chBytes) == 0 {
+			writeErr(w, http.StatusInternalServerError, "corrupt helper challenge")
+			return
+		}
+		allowCreds := make([]protocol.CredentialDescriptor, 0, len(req.HelperAllowedCreds))
+		for _, cidB64 := range req.HelperAllowedCreds {
+			cidBytes, err := base64.RawURLEncoding.DecodeString(cidB64)
+			if err != nil || len(cidBytes) == 0 {
+				continue
+			}
+			var transports []protocol.AuthenticatorTransport
+			if rawList := req.HelperAllowedTransports[cidB64]; len(rawList) > 0 {
+				transports = make([]protocol.AuthenticatorTransport, 0, len(rawList))
+				for _, tr := range rawList {
+					if tr != "" {
+						transports = append(transports, protocol.AuthenticatorTransport(tr))
+					}
+				}
+			}
+			if len(transports) == 0 {
+				// Backward-compatible fallback when older helper/secdesk omits transports.
+				transports = []protocol.AuthenticatorTransport{protocol.Hybrid, protocol.Internal}
+			}
+			allowCreds = append(allowCreds, protocol.CredentialDescriptor{
+				Type:         protocol.PublicKeyCredentialType,
+				CredentialID: protocol.URLEncodedBase64(cidBytes),
+				Transport:    transports,
+			})
+		}
+		timeoutMS := int(remain.Milliseconds())
+		if timeoutMS < 1000 {
+			timeoutMS = 1000
+		}
+		assertion := &protocol.CredentialAssertion{
+			Response: protocol.PublicKeyCredentialRequestOptions{
+				Challenge:          protocol.URLEncodedBase64(chBytes),
+				Timeout:            timeoutMS,
+				RelyingPartyID:     req.HelperRPID,
+				AllowedCredentials: allowCreds,
+				UserVerification:   protocol.VerificationRequired,
+			},
+		}
+		writeJSON(w, http.StatusOK, assertion)
+		return
+	}
+
 	// Reload store in case owner enrolled a new passkey via standalone CLI.
 	_ = g.Auth.Store().Reload()
 
@@ -606,7 +696,18 @@ func (g *Gateway) handleApproveFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parsed, err := protocol.ParseCredentialRequestResponse(r)
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read webauthn assertion body: "+err.Error())
+		return
+	}
+
+	if req.HelperSigned {
+		g.handleApproveFinishHelperSigned(w, req, rawBody)
+		return
+	}
+
+	parsed, err := protocol.ParseCredentialRequestResponseBytes(rawBody)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid webauthn assertion payload: "+err.Error())
 		return
@@ -652,6 +753,122 @@ func (g *Gateway) handleApproveFinish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, approvedReq)
 }
 
+func (g *Gateway) handleApproveFinishHelperSigned(w http.ResponseWriter, req *approval.Request, rawAssertion []byte) {
+	se, ok := g.Executor.(helper.SignedExecutor)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "privileged signed executor not configured")
+		return
+	}
+	if !json.Valid(rawAssertion) {
+		writeErr(w, http.StatusBadRequest, "invalid webauthn assertion json")
+		return
+	}
+
+	execCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	execResp, err := se.ExecutePrivilegedSigned(execCtx, helper.ExecuteSignedRequest{
+		Op:                helper.OpExecuteSigned,
+		ChallengeID:       req.HelperChallengeID,
+		WebAuthnAssertion: json.RawMessage(rawAssertion),
+	})
+	if err != nil {
+		if g.Audit != nil {
+			_ = g.Audit.Log(audit.Entry{
+				RequestID:     req.ID,
+				ActionID:      req.Payload.ActionID,
+				PayloadSHA256: req.PayloadSHA256,
+				Decision:      "verify_failed",
+				Detail:        err.Error(),
+			})
+		}
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if !execResp.OK {
+		msg := execResp.Error
+		if msg == "" {
+			msg = execResp.Result.Error
+		}
+		if msg == "" {
+			msg = "privileged helper rejected WebAuthn assertion"
+		}
+		if g.Audit != nil {
+			_ = g.Audit.Log(audit.Entry{
+				RequestID:     req.ID,
+				ActionID:      req.Payload.ActionID,
+				PayloadSHA256: req.PayloadSHA256,
+				Decision:      "verify_failed",
+				Detail:        msg,
+			})
+		}
+		writeErr(w, http.StatusForbidden, msg)
+		return
+	}
+
+	approvedReq, err := g.Approvals.Approve(req.ID, execResp.CredentialIDPrefix, execResp.ApprovedBy)
+	if err != nil {
+		writeApprovalErr(w, err)
+		return
+	}
+	if g.Audit != nil {
+		_ = g.Audit.Log(audit.Entry{
+			RequestID:          approvedReq.ID,
+			ActionID:           approvedReq.Payload.ActionID,
+			PayloadSHA256:      approvedReq.PayloadSHA256,
+			Decision:           "approved",
+			CredentialIDPrefix: execResp.CredentialIDPrefix,
+			Detail:             "helper-verified approval by " + execResp.ApprovedBy,
+		})
+	}
+	_, _ = g.Approvals.MarkExecuting(approvedReq.ID)
+
+	res := execResp.Result
+	if req.Payload.Kind == "add_action" && res.ExitCode == 0 && res.Error == "" && g.ActionsPath != "" {
+		if reloaded, rerr := config.LoadActions(g.ActionsPath); rerr == nil {
+			g.SetActions(reloaded)
+			if defExec, ok := g.Executor.(*helper.DefaultExecutor); ok {
+				defExec.SetActions(reloaded)
+			}
+		}
+	}
+
+	g.logExecutionAudit(req, execResp.CredentialIDPrefix, res)
+	completedReq, err := g.Approvals.Complete(req.ID, res)
+	if err != nil {
+		writeApprovalErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, completedReq)
+}
+
+func (g *Gateway) logExecutionAudit(req *approval.Request, credPrefix string, res approval.ExecutionResult) {
+	if g.Audit == nil {
+		return
+	}
+	code := res.ExitCode
+	decision := "completed"
+	if strings.Contains(res.Error, artifact.ErrTamperDetected.Error()) {
+		decision = "tamper_blocked"
+	} else if res.Error != "" || res.ExitCode != 0 {
+		decision = "failed"
+	}
+	detail := res.Error
+	if detail == "" && req.Payload.Kind == "add_action" && req.Payload.ProposedAction != nil {
+		detail = fmt.Sprintf("added allowlist rule %s (%s)", req.Payload.ProposedAction.ID, req.Payload.ProposedAction.Command)
+	}
+	_ = g.Audit.Log(audit.Entry{
+		RequestID:          req.ID,
+		ActionID:           req.Payload.ActionID,
+		PayloadSHA256:      req.PayloadSHA256,
+		Decision:           decision,
+		CredentialIDPrefix: credPrefix,
+		ExitCode:           &code,
+		DurationMS:         res.DurationMS,
+		Detail:             detail,
+	})
+}
+
 func (g *Gateway) executeApproved(req *approval.Request, credPrefix string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -662,29 +879,7 @@ func (g *Gateway) executeApproved(req *approval.Request, credPrefix string) {
 	} else {
 		res = approval.ExecutionResult{ExitCode: 1, Error: "no executor configured"}
 	}
-	if g.Audit != nil {
-		code := res.ExitCode
-		decision := "completed"
-		if strings.Contains(res.Error, artifact.ErrTamperDetected.Error()) {
-			decision = "tamper_blocked"
-		} else if res.Error != "" || res.ExitCode != 0 {
-			decision = "failed"
-		}
-		detail := res.Error
-		if detail == "" && req.Payload.Kind == "add_action" && req.Payload.ProposedAction != nil {
-			detail = fmt.Sprintf("added allowlist rule %s (%s)", req.Payload.ProposedAction.ID, req.Payload.ProposedAction.Command)
-		}
-		_ = g.Audit.Log(audit.Entry{
-			RequestID:          req.ID,
-			ActionID:           req.Payload.ActionID,
-			PayloadSHA256:      req.PayloadSHA256,
-			Decision:           decision,
-			CredentialIDPrefix: credPrefix,
-			ExitCode:           &code,
-			DurationMS:         res.DurationMS,
-			Detail:             detail,
-		})
-	}
+	g.logExecutionAudit(req, credPrefix, res)
 	_, _ = g.Approvals.Complete(req.ID, res)
 }
 
@@ -722,6 +917,47 @@ func (g *Gateway) handleApproveDeny(w http.ResponseWriter, r *http.Request) {
 
 // ---- ipc.Handler implementation (read/submit/wait ONLY; strictly NO approve/enroll!) ----
 
+func (g *Gateway) signedExecutor() (helper.SignedExecutor, bool) {
+	if g.Executor == nil {
+		return nil, false
+	}
+	se, ok := g.Executor.(helper.SignedExecutor)
+	if !ok {
+		return nil, false
+	}
+	avail, _ := g.Executor.HelperAvailable()
+	return se, avail
+}
+
+// alignSnapshotsToAuthoritative keeps only UI preview snapshots whose SHA-256 matches
+// the privileged helper's authoritative artifact bindings.
+func alignSnapshotsToAuthoritative(snaps []artifact.Snapshot, authBindings []artifact.Binding) []artifact.Snapshot {
+	if len(authBindings) == 0 {
+		return nil
+	}
+	byHash := make(map[string]artifact.Snapshot, len(snaps))
+	for _, s := range snaps {
+		byHash[s.SHA256] = s
+	}
+	out := make([]artifact.Snapshot, 0, len(authBindings))
+	for _, b := range authBindings {
+		if s, ok := byHash[b.SHA256]; ok {
+			s.Path = b.Path
+			s.ResolvedPath = b.ResolvedPath
+			s.SizeBytes = b.SizeBytes
+			out = append(out, s)
+		} else {
+			out = append(out, artifact.Snapshot{
+				Path:         b.Path,
+				ResolvedPath: b.ResolvedPath,
+				SHA256:       b.SHA256,
+				SizeBytes:    b.SizeBytes,
+			})
+		}
+	}
+	return out
+}
+
 func (g *Gateway) Status(_ context.Context) ipc.StatusResponse {
 	helperOK, helperMode := false, "none"
 	if g.Executor != nil {
@@ -730,6 +966,13 @@ func (g *Gateway) Status(_ context.Context) ipc.StatusResponse {
 	actionsCount := 0
 	if cfg := g.currentActions(); cfg != nil {
 		actionsCount = len(cfg.ForPlatform(runtime.GOOS))
+	}
+	passkeys := g.Auth.Store().Count()
+	sysCreds := config.SystemCredentialsFile()
+	if _, err := os.Stat(sysCreds); err == nil {
+		if sysStore, err := auth.NewStore(sysCreds); err == nil && sysStore.Count() > passkeys {
+			passkeys = sysStore.Count()
+		}
 	}
 	return ipc.StatusResponse{
 		OK:               true,
@@ -740,7 +983,7 @@ func (g *Gateway) Status(_ context.Context) ipc.StatusResponse {
 		TLSMode:          g.TLSMode,
 		PublicBaseURL:    g.PublicBaseURL,
 		RPID:             g.RPID,
-		EnrolledPasskeys: g.Auth.Store().Count(),
+		EnrolledPasskeys: passkeys,
 		HelperAvailable:  helperOK,
 		HelperMode:       helperMode,
 		ActionsLoaded:    actionsCount,
@@ -831,7 +1074,7 @@ func (g *Gateway) SubmitAction(ctx context.Context, req ipc.SubmitActionRequest)
 		return nil, fmt.Errorf("inspect artifacts: %w", err)
 	}
 
-	created, err := g.Approvals.Create(approval.CreateParams{
+	params := approval.CreateParams{
 		Kind:           "action",
 		ActionID:       spec.ID,
 		Title:          spec.Title,
@@ -846,7 +1089,48 @@ func (g *Gateway) SubmitAction(ctx context.Context, req ipc.SubmitActionRequest)
 		Reason:         reason,
 		Artifacts:      snaps,
 		CallbackURL:    strings.TrimSpace(req.CallbackURL),
-	})
+	}
+
+	if spec.RequiresHelper {
+		if se, ok := g.signedExecutor(); ok {
+			reqID, err := approval.NewRequestID()
+			if err != nil {
+				return nil, err
+			}
+			mintResp, err := se.MintPrivilegedChallenge(ctx, helper.MintChallengeRequest{
+				Op:           helper.OpMintChallenge,
+				RequestID:    reqID,
+				Kind:         "action",
+				ActionID:     spec.ID,
+				Args:         req.Args,
+				InspectFiles: req.InspectFiles,
+				Summary:      summary,
+				Reason:       reason,
+				TTLSeconds:   int(g.Approvals.DefaultTTL().Seconds()),
+			})
+			if err != nil {
+				return nil, fmt.Errorf("privileged helper mint_challenge: %w", err)
+			}
+			if !mintResp.OK {
+				return nil, fmt.Errorf("privileged helper rejected request: %s", mintResp.Error)
+			}
+			authPayload := mintResp.CanonicalPayload
+			expAt := mintResp.ExpiresAt
+			params.RequestID = reqID
+			params.HelperSigned = true
+			params.HelperChallengeID = mintResp.ChallengeID
+			params.HelperChallengeB64 = mintResp.ChallengeB64URL
+			params.HelperRPID = mintResp.RPID
+			params.HelperAllowedCreds = mintResp.AllowedCredentialIDs
+			params.HelperAllowedTransports = mintResp.AllowedCredentialTransports
+			params.AuthoritativePayload = &authPayload
+			params.PayloadSHA256 = mintResp.PayloadSHA256
+			params.ExpiresAt = &expAt
+			params.Artifacts = alignSnapshotsToAuthoritative(snaps, mintResp.Artifacts)
+		}
+	}
+
+	created, err := g.Approvals.Create(params)
 	if err != nil {
 		return nil, err
 	}
@@ -899,7 +1183,7 @@ func (g *Gateway) SubmitUAC(ctx context.Context, req ipc.SubmitUACRequest) (*ipc
 	if mode == "click" {
 		title = fmt.Sprintf("Click Windows UAC Secure Desktop (%.2f, %.2f)", *req.X, *req.Y)
 	}
-	created, err := g.Approvals.Create(approval.CreateParams{
+	params := approval.CreateParams{
 		Kind:          "uac",
 		ActionID:      "uac_" + mode,
 		Title:         title,
@@ -914,7 +1198,45 @@ func (g *Gateway) SubmitUAC(ctx context.Context, req ipc.SubmitUACRequest) (*ipc
 		CallbackURL:   strings.TrimSpace(req.CallbackURL),
 		DesktopName:   desktop,
 		ScreenshotPNG: pngBytes,
-	})
+	}
+	if se, ok := g.signedExecutor(); ok {
+		reqID, err := approval.NewRequestID()
+		if err != nil {
+			return nil, err
+		}
+		mintResp, err := se.MintPrivilegedChallenge(ctx, helper.MintChallengeRequest{
+			Op:           helper.OpMintChallenge,
+			RequestID:    reqID,
+			Kind:         "uac",
+			UACMode:      mode,
+			UACX:         req.X,
+			UACY:         req.Y,
+			InspectFiles: req.InspectFiles,
+			Summary:      summary,
+			Reason:       reason,
+			TTLSeconds:   int(g.Approvals.DefaultTTL().Seconds()),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("privileged helper mint_challenge (uac): %w", err)
+		}
+		if !mintResp.OK {
+			return nil, fmt.Errorf("privileged helper rejected uac request: %s", mintResp.Error)
+		}
+		authPayload := mintResp.CanonicalPayload
+		expAt := mintResp.ExpiresAt
+		params.RequestID = reqID
+		params.HelperSigned = true
+		params.HelperChallengeID = mintResp.ChallengeID
+		params.HelperChallengeB64 = mintResp.ChallengeB64URL
+		params.HelperRPID = mintResp.RPID
+		params.HelperAllowedCreds = mintResp.AllowedCredentialIDs
+		params.HelperAllowedTransports = mintResp.AllowedCredentialTransports
+		params.AuthoritativePayload = &authPayload
+		params.PayloadSHA256 = mintResp.PayloadSHA256
+		params.ExpiresAt = &expAt
+		params.Artifacts = alignSnapshotsToAuthoritative(snaps, mintResp.Artifacts)
+	}
+	created, err := g.Approvals.Create(params)
 	if err != nil {
 		return nil, err
 	}
@@ -971,7 +1293,7 @@ func (g *Gateway) SubmitAdhoc(ctx context.Context, req ipc.SubmitAdhocRequest) (
 		timeoutSec = config.DefaultActionTimout
 	}
 
-	created, err := g.Approvals.Create(approval.CreateParams{
+	params := approval.CreateParams{
 		Kind:           "adhoc",
 		ActionID:       actionID,
 		Title:          title,
@@ -985,7 +1307,49 @@ func (g *Gateway) SubmitAdhoc(ctx context.Context, req ipc.SubmitAdhocRequest) (
 		Reason:         reason,
 		Artifacts:      snaps,
 		CallbackURL:    strings.TrimSpace(req.CallbackURL),
-	})
+	}
+	if req.Elevated {
+		if se, ok := g.signedExecutor(); ok {
+			reqID, err := approval.NewRequestID()
+			if err != nil {
+				return nil, err
+			}
+			mintResp, err := se.MintPrivilegedChallenge(ctx, helper.MintChallengeRequest{
+				Op:             helper.OpMintChallenge,
+				RequestID:      reqID,
+				Kind:           "adhoc",
+				Command:        cmdPath,
+				Argv:           append([]string(nil), req.Args...),
+				WorkingDir:     workDir,
+				TimeoutSeconds: timeoutSec,
+				InspectFiles:   req.InspectFiles,
+				Summary:        summary,
+				Reason:         reason,
+				TTLSeconds:     int(g.Approvals.DefaultTTL().Seconds()),
+			})
+			if err != nil {
+				return nil, fmt.Errorf("privileged helper mint_challenge (adhoc): %w", err)
+			}
+			if !mintResp.OK {
+				return nil, fmt.Errorf("privileged helper rejected adhoc request: %s", mintResp.Error)
+			}
+			authPayload := mintResp.CanonicalPayload
+			expAt := mintResp.ExpiresAt
+			params.RequestID = reqID
+			params.HelperSigned = true
+			params.HelperChallengeID = mintResp.ChallengeID
+			params.HelperChallengeB64 = mintResp.ChallengeB64URL
+			params.HelperRPID = mintResp.RPID
+			params.HelperAllowedCreds = mintResp.AllowedCredentialIDs
+			params.HelperAllowedTransports = mintResp.AllowedCredentialTransports
+			params.AuthoritativePayload = &authPayload
+			params.PayloadSHA256 = mintResp.PayloadSHA256
+			params.ExpiresAt = &expAt
+			params.Artifacts = alignSnapshotsToAuthoritative(snaps, mintResp.Artifacts)
+		}
+	}
+
+	created, err := g.Approvals.Create(params)
 	if err != nil {
 		return nil, err
 	}
@@ -1062,7 +1426,7 @@ func (g *Gateway) SubmitAddAction(ctx context.Context, req ipc.SubmitAddActionRe
 		approvalRisk = "critical"
 	}
 	specCopy := spec
-	created, err := g.Approvals.Create(approval.CreateParams{
+	params := approval.CreateParams{
 		Kind:           "add_action",
 		ActionID:       "add_action:" + spec.ID,
 		Title:          fmt.Sprintf("新增白名单规则：%s", spec.Title),
@@ -1077,7 +1441,46 @@ func (g *Gateway) SubmitAddAction(ctx context.Context, req ipc.SubmitAddActionRe
 		Reason:         reason,
 		Artifacts:      snaps,
 		CallbackURL:    strings.TrimSpace(req.CallbackURL),
-	})
+	}
+	if g.ActionsPath == config.SystemActionsFile() {
+		if se, ok := g.signedExecutor(); ok {
+			reqID, err := approval.NewRequestID()
+			if err != nil {
+				return nil, err
+			}
+			mintSpec := spec
+			mintResp, err := se.MintPrivilegedChallenge(ctx, helper.MintChallengeRequest{
+				Op:             helper.OpMintChallenge,
+				RequestID:      reqID,
+				Kind:           "add_action",
+				ProposedAction: &mintSpec,
+				InspectFiles:   req.InspectFiles,
+				Summary:        summary,
+				Reason:         reason,
+				TTLSeconds:     int(g.Approvals.DefaultTTL().Seconds()),
+			})
+			if err != nil {
+				return nil, fmt.Errorf("privileged helper mint_challenge (add_action): %w", err)
+			}
+			if !mintResp.OK {
+				return nil, fmt.Errorf("privileged helper rejected add_action request: %s", mintResp.Error)
+			}
+			authPayload := mintResp.CanonicalPayload
+			expAt := mintResp.ExpiresAt
+			params.RequestID = reqID
+			params.HelperSigned = true
+			params.HelperChallengeID = mintResp.ChallengeID
+			params.HelperChallengeB64 = mintResp.ChallengeB64URL
+			params.HelperRPID = mintResp.RPID
+			params.HelperAllowedCreds = mintResp.AllowedCredentialIDs
+			params.HelperAllowedTransports = mintResp.AllowedCredentialTransports
+			params.AuthoritativePayload = &authPayload
+			params.PayloadSHA256 = mintResp.PayloadSHA256
+			params.ExpiresAt = &expAt
+			params.Artifacts = alignSnapshotsToAuthoritative(snaps, mintResp.Artifacts)
+		}
+	}
+	created, err := g.Approvals.Create(params)
 	if err != nil {
 		return nil, err
 	}

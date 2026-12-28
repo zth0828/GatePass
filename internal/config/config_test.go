@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,9 @@ func TestParseAndResolveArgs(t *testing.T) {
 	}
 	escapeLink := filepath.Join(allowedDir, "escape.pkg")
 	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows requires privilege or Developer Mode for symlinks")
+		}
 		t.Fatal(err)
 	}
 
@@ -153,8 +157,8 @@ func TestExampleActionsYAMLValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadActions(%s): %v", examplePath, err)
 	}
-	if !cfg.AllowAdhoc || !cfg.AllowAddAction {
-		t.Fatalf("expected example config to set allow_adhoc=true and allow_add_action=true")
+	if cfg.AllowAdhoc || cfg.AllowAddAction {
+		t.Fatalf("expected example config to default allow_adhoc=false and allow_add_action=false for safety")
 	}
 	if len(cfg.ForPlatform("darwin")) == 0 {
 		t.Fatal("expected darwin example actions")
@@ -275,5 +279,43 @@ actions:
 	}
 	if !reloaded.AllowAdhoc || !reloaded.AllowAddAction {
 		t.Fatal("expected policy flags preserved on atomic rewrite")
+	}
+
+	// Missing-file init must default allow_adhoc and allow_add_action to false (v0.4 secure-by-default).
+	freshPath := filepath.Join(tmp, "fresh-actions.yaml")
+	freshCfg, err := AppendActionAtomic(freshPath, ActionSpec{
+		ID:        "fresh_check",
+		Title:     "Fresh Check",
+		Platform:  "any",
+		Risk:      "low",
+		Command:   "/bin/date",
+		FixedArgs: []string{"-u"},
+	})
+	if err != nil {
+		t.Fatalf("AppendActionAtomic fresh file: %v", err)
+	}
+	if freshCfg.AllowAdhoc || freshCfg.AllowAddAction {
+		t.Fatalf("expected missing-file AppendActionAtomic defaults allow_adhoc=false allow_add_action=false, got adhoc=%v add=%v",
+			freshCfg.AllowAdhoc, freshCfg.AllowAddAction)
+	}
+	if SystemCredentialsFile() == "" || SystemHelperStateDir() == "" || SystemStagingDir() == "" {
+		t.Fatal("expected non-empty v0.4 system paths")
+	}
+}
+
+func TestWindowsPrefixCaseInsensitive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific case-insensitive prefix check")
+	}
+	spec := ParamSpec{
+		Type:            "path",
+		AllowedPrefixes: []string{`C:\Users\`, `C:\ProgramData\GatePass\staging\`},
+		AllowedSuffixes: []string{".msi"},
+	}
+	if err := checkPathConstraints("msi_path", `c:\users\alice\downloads\app.msi`, spec); err != nil {
+		t.Fatalf("expected lowercase Windows path to match C:\\Users\\ prefix, got: %v", err)
+	}
+	if err := checkPathConstraints("msi_path", `C:\Temp\evil.msi`, spec); err == nil {
+		t.Fatal("expected path outside allowed_prefixes to be rejected")
 	}
 }

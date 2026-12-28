@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -51,12 +52,19 @@ var (
 func RunAgent() error {
 	runtime.LockOSThread()
 	setDPIAware()
-	if ws, _, _ := pOpenWindowStation.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("WinSta0"))), 0, 0x37F); ws != 0 {
-		pSetProcessWindowStation.Call(ws)
+	var initErr string
+	if ws, _, err := pOpenWindowStation.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("WinSta0"))), 0, 0x37F); ws != 0 {
+		if r, _, serr := pSetProcessWindowStation.Call(ws); r == 0 {
+			initErr = fmt.Sprintf("SetProcessWindowStation(WinSta0): %v", serr)
+			fmt.Fprintf(os.Stderr, "secdesk-agent: %s\n", initErr)
+		}
+	} else {
+		initErr = fmt.Sprintf("OpenWindowStationW(WinSta0): %v", err)
+		fmt.Fprintf(os.Stderr, "secdesk-agent: %s\n", initErr)
 	}
 	var session uint32
 	_ = windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session)
-	a := &agent{session: session}
+	a := &agent{session: session, attachErr: initErr}
 	in := bufio.NewReaderSize(os.Stdin, 64<<10)
 	out := bufio.NewWriterSize(os.Stdout, 1<<20)
 	for {
@@ -90,7 +98,7 @@ func (a *agent) handle(op byte, body []byte) ([]byte, error) {
 		return b, nil
 	case OpState:
 		name := a.attach()
-		return State{Locked: sessionLocked(a.session), Secure: name != "" && name != "Default", Desktop: name}.Encode(), nil
+		return State{Locked: sessionLocked(a.session), Secure: isSecureDesktop(name), Desktop: name}.Encode(), nil
 	case OpGrab:
 		req, err := DecodeGrab(body)
 		if err != nil {
@@ -111,13 +119,13 @@ func (a *agent) handle(op byte, body []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if name := a.attach(); op == OpInputSecure && (name == "" || name == "Default") {
+		if name := a.attach(); op == OpInputSecure && !isSecureDesktop(name) {
 			return nil, ErrNotSecure
 		}
 		if sendInput(raw, n) == nil {
 			return nil, nil
 		}
-		if name := a.attach(); op == OpInputSecure && (name == "" || name == "Default") {
+		if name := a.attach(); op == OpInputSecure && !isSecureDesktop(name) {
 			return nil, ErrNotSecure
 		}
 		if err := sendInput(raw, n); err != nil {
@@ -129,12 +137,19 @@ func (a *agent) handle(op byte, body []byte) ([]byte, error) {
 	}
 }
 
+func isSecureDesktop(name string) bool {
+	return name != "" && !strings.EqualFold(name, "Default")
+}
+
 func sendInput(raw []byte, n int) error {
 	aligned := make([]uint64, (len(raw)+7)/8)
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(&aligned[0])), len(raw)), raw)
 	r, _, err := pSendInput.Call(uintptr(n), uintptr(unsafe.Pointer(&aligned[0])), InputSize)
 	if int(r) == n {
 		return nil
+	}
+	if err == nil || errors.Is(err, windows.ERROR_SUCCESS) {
+		return fmt.Errorf("SendInput inserted %d/%d events", int(r), n)
 	}
 	return err
 }

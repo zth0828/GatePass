@@ -2,11 +2,12 @@ version: 1
 # GatePass v0.2 policy flags:
 # allow_adhoc: permits phone-fingerprint-approved one-time elevated (root/LocalSystem) commands
 #   via `gatepass_request_adhoc` (strictly absolute binary + argv, no shell interpolation, hard safety seatbelt).
-#   Set to false if you want to restrict elevated execution strictly to pre-declared actions below.
-allow_adhoc: true
+#   Defaults to false (safe-by-default). Set to true only after verifying your privileged helper/secdesk trust boundary.
+allow_adhoc: false
 # allow_add_action: permits proposing new permanent allowlist rules via `gatepass_request_add_action`
 #   (NEVER applied silently; always requires phone fingerprint approval before atomic YAML write & hot-reload).
-allow_add_action: true
+#   Defaults to false (safe-by-default). Set to true only after verifying your privileged helper/secdesk trust boundary.
+allow_add_action: false
 actions:
   # ---------------- macOS allowlisted privileged actions ----------------
   - id: upgrade_flowgate

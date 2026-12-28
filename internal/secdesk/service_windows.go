@@ -4,7 +4,6 @@ package secdesk
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -12,26 +11,35 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/zth0828/gatepass/internal/artifact"
 	"github.com/zth0828/gatepass/internal/config"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
 
-// pipeSDDL grants full access to LocalSystem (SY) and read/write data only
-// (no FILE_CREATE_PIPE_INSTANCE) to interactive users (IU). Every connection
-// is additionally verified to originate from the active console session.
+// pipeSDDL grants full access to LocalSystem (SY) and 0x00100083
+// (SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA)
+// to interactive users (IU). FILE_CREATE_PIPE_INSTANCE (0x0004) is explicitly
+// omitted to prevent pipe squatting. Every connection is verified to originate
+// from the active console session, and v0.4 enforces cryptographic WebAuthn
+// verification (OpMintChallenge / OpExecuteSigned) on every privileged operation.
 const pipeSDDL = "D:P(A;;GA;;;SY)(A;;0x00100083;;;IU)"
 
-// RunService runs the GatePassSecDesk Windows service (or in foreground when invoked manually).
+// RunService runs the GatePassSecDesk Windows service without a signed handler.
+// Prefer RunServiceWithHandler so OpMintChallenge and OpExecuteSigned are wired.
 func RunService(actionsConfigPath string) error {
+	return RunServiceWithHandler(actionsConfigPath, nil)
+}
+
+// RunServiceWithHandler runs the GatePassSecDesk Windows service (or in foreground when invoked manually)
+// with the v0.4 SignedHandler wired to OpMintChallenge and OpExecuteSigned.
+func RunServiceWithHandler(actionsConfigPath string, handler SignedHandler) error {
 	logTo()
 	if actionsConfigPath == "" {
 		actionsConfigPath = config.SystemActionsFile()
@@ -40,7 +48,7 @@ func RunService(actionsConfigPath string) error {
 	if err != nil {
 		return err
 	}
-	b := newBroker(actionsConfigPath)
+	b := newBroker(actionsConfigPath, handler)
 	if !isSvc {
 		return b.serve(make(chan struct{}))
 	}
@@ -83,6 +91,10 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<
 				s <- svc.Status{State: svc.StopPending}
 				close(stop)
 				h.b.stopAgent()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+				}
 				return false, 0
 			}
 		case err := <-done:
@@ -96,6 +108,7 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<
 type broker struct {
 	mu          sync.Mutex
 	actionsPath string
+	signed      SignedHandler
 	agent       *agentProc
 	lastErr     time.Time
 }
@@ -107,8 +120,8 @@ type agentProc struct {
 	out     *bufio.Reader
 }
 
-func newBroker(actionsPath string) *broker {
-	return &broker{actionsPath: actionsPath}
+func newBroker(actionsPath string, handler SignedHandler) *broker {
+	return &broker{actionsPath: actionsPath, signed: handler}
 }
 
 func (b *broker) serve(stop chan struct{}) error {
@@ -121,13 +134,17 @@ func (b *broker) serve(stop chan struct{}) error {
 		SecurityDescriptor: sd,
 	}
 	name, _ := windows.UTF16PtrFromString(PipeName)
+	var stopping atomic.Bool
+	go func() {
+		<-stop
+		stopping.Store(true)
+		wakePipe(name)
+	}()
 	first := true
 	log.Printf("secdesk-service: serving %s (pid %d)", PipeName, os.Getpid())
 	for {
-		select {
-		case <-stop:
+		if stopping.Load() {
 			return nil
-		default:
 		}
 		const pipeAccessDuplex, firstInstance = 0x3, 0x00080000
 		const pipeRejectRemote = 0x8
@@ -146,6 +163,9 @@ func (b *broker) serve(stop chan struct{}) error {
 			sa,
 		)
 		if err != nil {
+			if stopping.Load() {
+				return nil
+			}
 			if first {
 				return fmt.Errorf("create pipe: %w", err)
 			}
@@ -156,9 +176,35 @@ func (b *broker) serve(stop chan struct{}) error {
 		first = false
 		if err := windows.ConnectNamedPipe(h, nil); err != nil && err != windows.ERROR_PIPE_CONNECTED {
 			windows.CloseHandle(h)
+			if stopping.Load() {
+				return nil
+			}
 			continue
 		}
+		if stopping.Load() {
+			windows.CloseHandle(h)
+			return nil
+		}
 		go b.handleClient(h)
+	}
+}
+
+func wakePipe(name *uint16) {
+	const fileReadData, fileWriteData = 0x1, 0x2
+	for i := 0; i < 3; i++ {
+		h, err := windows.CreateFile(
+			name,
+			fileReadData|fileWriteData|windows.SYNCHRONIZE,
+			0, nil,
+			windows.OPEN_EXISTING,
+			windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
+			0,
+		)
+		if err == nil {
+			windows.CloseHandle(h)
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -190,177 +236,41 @@ func (b *broker) handleClient(h windows.Handle) {
 			_ = w.Flush()
 			return
 		}
-		var reply []byte
-		switch op {
-		case OpSAS:
-			err = sendSAS()
-		case OpExecAction:
-			reply, err = b.execAllowlistedAction(body)
-		case OpExecAdhoc:
-			reply, err = b.execAdhocCommand(body)
-		case OpAddAction:
-			reply, err = b.addAllowlistAction(body)
-		default:
-			reply, err = b.forward(op, body)
-		}
-		if WriteReply(w, reply, err) != nil || w.Flush() != nil {
+		reply, opErr := DispatchPipeOp(context.Background(), op, body, b.signed, b.forward, b.execUACSecureInput)
+		if WriteReply(w, reply, opErr) != nil || w.Flush() != nil {
 			return
 		}
 	}
 }
 
-func (b *broker) execAllowlistedAction(body []byte) ([]byte, error) {
-	req, err := DecodeExecActionRequest(body)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := config.LoadActions(b.actionsPath)
-	if err != nil {
-		return nil, fmt.Errorf("load actions config %s: %w", b.actionsPath, err)
-	}
-	spec, ok := cfg.Find(req.ActionID)
-	if !ok {
-		return nil, fmt.Errorf("action %q is not allowlisted", req.ActionID)
-	}
-	if spec.Platform != "any" && spec.Platform != "windows" {
-		return nil, fmt.Errorf("action %q is not permitted on windows", req.ActionID)
-	}
-	if spec.BinarySHA256 != "" {
-		if err := config.VerifyFileSHA256(spec.Command, spec.BinarySHA256); err != nil {
-			return nil, fmt.Errorf("binary integrity check failed: %w", err)
+// execUACSecureInput is invoked ONLY by the verified v0.4 SignedHandler after WebAuthn UV=1
+// verification succeeds for a stored kind="uac" challenge.
+func (b *broker) execUACSecureInput(mode string, x, y *float64) error {
+	var (
+		raw []byte
+		n   int
+		err error
+	)
+	switch mode {
+	case "", "yes":
+		raw, n = EncodeUACYes()
+	case "click":
+		if x == nil || y == nil {
+			return errors.New("uac click mode requires x and y coordinates")
 		}
-	}
-	argv, _, err := spec.ResolveArgs(req.Args)
-	if err != nil {
-		return nil, err
-	}
-	if err := artifact.VerifyBindings(req.ExpectedArtifacts); err != nil {
-		return ExecActionResponse{
-			ExitCode: 1,
-			Error:    err.Error(),
-		}.Encode()
-	}
-	timeout := time.Duration(spec.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	start := time.Now()
-	cmd := exec.CommandContext(ctx, spec.Command, argv...)
-	if spec.WorkingDir != "" {
-		cmd.Dir = spec.WorkingDir
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-
-	resp := ExecActionResponse{
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
-		DurationMS: time.Since(start).Milliseconds(),
-	}
-	if runErr != nil {
-		resp.Error = runErr.Error()
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			resp.ExitCode = exitErr.ExitCode()
-		} else {
-			resp.ExitCode = 1
+		raw, n, err = EncodeRectMouseClick(*x, *y, PrimaryRect(), VirtualRect())
+		if err != nil {
+			return err
 		}
+	default:
+		return fmt.Errorf("unsupported uac mode %q", mode)
 	}
-	return resp.Encode()
-}
-
-func (b *broker) execAdhocCommand(body []byte) ([]byte, error) {
-	req, err := DecodeExecAdhocRequest(body)
-	if err != nil {
-		return nil, err
+	_, err = b.forward(OpInputSecure, EncodeInput(raw, n))
+	var remote *ErrRemote
+	if errors.As(err, &remote) && remote.Msg == ErrNotSecure.Error() {
+		return ErrNotSecure
 	}
-	cfg, err := config.LoadActions(b.actionsPath)
-	if err != nil {
-		return nil, fmt.Errorf("load actions config %s: %w", b.actionsPath, err)
-	}
-	if !cfg.AllowAdhoc {
-		return nil, errors.New("elevated ad-hoc commands are disabled in actions.yaml (set allow_adhoc: true)")
-	}
-	if err := config.ValidateAdhocCommand(req.Command, req.Argv, req.WorkingDir); err != nil {
-		return nil, err
-	}
-	if err := artifact.VerifyBindings(req.ExpectedArtifacts); err != nil {
-		return ExecActionResponse{
-			ExitCode: 1,
-			Error:    err.Error(),
-		}.Encode()
-	}
-	timeout := time.Duration(req.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	start := time.Now()
-	cmd := exec.CommandContext(ctx, req.Command, req.Argv...)
-	if req.WorkingDir != "" {
-		cmd.Dir = req.WorkingDir
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-
-	resp := ExecActionResponse{
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
-		DurationMS: time.Since(start).Milliseconds(),
-	}
-	if runErr != nil {
-		resp.Error = runErr.Error()
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			resp.ExitCode = exitErr.ExitCode()
-		} else {
-			resp.ExitCode = 1
-		}
-	}
-	return resp.Encode()
-}
-
-func (b *broker) addAllowlistAction(body []byte) ([]byte, error) {
-	req, err := DecodeAddActionRequest(body)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := config.LoadActions(b.actionsPath)
-	if err != nil {
-		return nil, fmt.Errorf("load actions config %s: %w", b.actionsPath, err)
-	}
-	if !cfg.AllowAddAction {
-		return nil, errors.New("adding new allowlist rules is disabled in actions.yaml (set allow_add_action: true)")
-	}
-	start := time.Now()
-	if _, err := config.AppendActionAtomic(b.actionsPath, req.Action); err != nil {
-		return nil, err
-	}
-	resp := ExecActionResponse{
-		Stdout:     fmt.Sprintf("Added allowlist action %q to %s", req.Action.ID, b.actionsPath),
-		ExitCode:   0,
-		DurationMS: time.Since(start).Milliseconds(),
-	}
-	return resp.Encode()
-}
-
-var pSendSAS = windows.NewLazySystemDLL("sas.dll").NewProc("SendSAS")
-
-func sendSAS() error {
-	if err := pSendSAS.Find(); err != nil {
-		return err
-	}
-	pSendSAS.Call(0)
-	return nil
+	return err
 }
 
 func (b *broker) forward(op byte, body []byte) ([]byte, error) {

@@ -165,9 +165,10 @@ func (c *Client) ApproveUACYes() error {
 	return c.inputSecure(raw, n)
 }
 
-// ApproveUACClick clicks at normalized coordinates (x, y) strictly on a secure desktop (Winlogon).
+// ApproveUACClick clicks at normalized coordinates (x, y) within the captured
+// primary monitor strictly on a secure desktop (Winlogon).
 func (c *Client) ApproveUACClick(normX, normY float64) error {
-	raw, n, err := EncodeNormalizedMouseClick(normX, normY)
+	raw, n, err := EncodeRectMouseClick(normX, normY, PrimaryRect(), VirtualRect())
 	if err != nil {
 		return err
 	}
@@ -222,6 +223,16 @@ func (c *Client) AddAction(req AddActionRequest) (ExecActionResponse, error) {
 	return DecodeExecActionResponse(reply)
 }
 
+// MintChallenge requests a v0.4 WebAuthn challenge from GatePassSecDesk (OpMintChallenge).
+func (c *Client) MintChallenge(reqJSON []byte) ([]byte, error) {
+	return c.Call(OpMintChallenge, reqJSON)
+}
+
+// ExecuteSigned forwards a WebAuthn assertion to GatePassSecDesk for verification and execution (OpExecuteSigned).
+func (c *Client) ExecuteSigned(reqJSON []byte) ([]byte, error) {
+	return c.Call(OpExecuteSigned, reqJSON)
+}
+
 // PrimaryRect returns the primary monitor's physical pixel rectangle.
 func PrimaryRect() Rect {
 	setDPIAware()
@@ -229,6 +240,23 @@ func PrimaryRect() Rect {
 	w, _, _ := gsm.Call(0)
 	h, _, _ := gsm.Call(1)
 	return Rect{0, 0, int32(w), int32(h)}
+}
+
+// VirtualRect returns the full virtual desktop physical pixel rectangle.
+func VirtualRect() Rect {
+	setDPIAware()
+	gsm := user32.NewProc("GetSystemMetrics")
+	const (
+		smXVirtualScreen  = 76
+		smYVirtualScreen  = 77
+		smCXVirtualScreen = 78
+		smCYVirtualScreen = 79
+	)
+	x, _, _ := gsm.Call(smXVirtualScreen)
+	y, _, _ := gsm.Call(smYVirtualScreen)
+	w, _, _ := gsm.Call(smCXVirtualScreen)
+	h, _, _ := gsm.Call(smCYVirtualScreen)
+	return Rect{int32(x), int32(y), int32(x) + int32(w), int32(y) + int32(h)}
 }
 
 func setDPIAware() {
