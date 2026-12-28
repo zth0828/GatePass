@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090e1a">
+  <title>GatePass · 提权审批</title>
+  <link rel="stylesheet" href="/static/style.css?v={{.AssetVersion}}">
+</head>
+<body>
+  <div id="approve-root" class="container" data-request-id="{{.RequestID}}" data-view-token="{{.ViewToken}}">
+    <header class="brand">
+      <div class="brand-top">
+        <div class="brand-title">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+          </span>
+          <span>GatePass 审批</span>
+        </div>
+        <span id="state-pill" class="state-pill state-pending">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="state-pill-text">待审批</span>
+        </span>
+      </div>
+      <div class="brand-sub">
+        <span class="host-pill">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"/>
+            <line x1="8" y1="21" x2="16" y2="21"/>
+            <line x1="12" y1="17" x2="12" y2="21"/>
+          </svg>
+          <span id="host-badge" class="host-text">{{.HostLabel}}</span>
+        </span>
+      </div>
+    </header>
+
+    <main id="approve-card" class="card">
+      <!-- Shown prominently at the top of the viewport once decided -->
+      <section id="decision-card" class="decision-card is-hidden" aria-live="polite">
+        <div class="decision-head">
+          <div id="decision-icon" class="decision-icon" aria-hidden="true"></div>
+          <div class="decision-copy">
+            <div id="decision-title" class="decision-title"></div>
+            <div id="decision-desc" class="decision-desc"></div>
+          </div>
+        </div>
+
+        <div id="decision-stats" class="decision-stats is-hidden">
+          <div class="stat-chip">
+            <div class="stat-label">退出码</div>
+            <div id="stat-exit" class="stat-val">-</div>
+          </div>
+          <div class="stat-chip">
+            <div class="stat-label">耗时</div>
+            <div id="stat-duration" class="stat-val">-</div>
+          </div>
+          <div class="stat-chip">
+            <div class="stat-label">审批设备</div>
+            <div id="stat-approver" class="stat-val">-</div>
+          </div>
+        </div>
+
+        <div id="receipt-wrap" class="receipt-block is-hidden">
+          <div class="receipt-label-row">
+            <span>执行回执</span>
+            <span id="receipt-cred-prefix"></span>
+          </div>
+          <pre id="receipt-output" class="receipt-box"></pre>
+        </div>
+
+        <div id="close-cue" class="close-cue is-hidden">操作已完成，可关闭此页面</div>
+      </section>
+
+      <div id="details-divider" class="details-divider is-hidden">请求详情</div>
+
+      <section class="request-details">
+        <!-- 1. 做什么 (What) -->
+        <div class="wysiwys-section wysiwys-what">
+          <div class="meta-row">
+            <span id="risk-badge" class="badge badge-risk-{{.Risk}}">
+              <span class="risk-dot" aria-hidden="true"></span>
+              <span id="risk-text">{{.RiskLabel}}</span>
+            </span>
+            <span id="elevated-badge" class="badge badge-elevated{{if not .Elevated}} is-hidden{{end}}">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              </svg>
+              <span id="elevated-text">{{.ElevatedLabel}}</span>
+            </span>
+            <span id="kind-badge" class="badge badge-kind">{{.KindLabel}}</span>
+            <span id="action-id" class="badge badge-mono{{if not .ActionID}} is-hidden{{end}}">{{.ActionID}}</span>
+          </div>
+
+          <div class="label label-tight">做什么 · WHAT</div>
+          <h1 id="action-title" class="summary-heading">{{.Summary}}</h1>
+          <div id="action-subtitle" class="summary-sub{{if not .ShowSubTitle}} is-hidden{{end}}">{{.Title}}</div>
+        </div>
+
+        <!-- 2. 为什么 (Why) -->
+        <div class="wysiwys-section">
+          <div class="label">为什么 · WHY</div>
+          <div id="reason-box" class="reason-box">{{.Reason}}</div>
+        </div>
+
+        <!-- 3. 将要执行的精确命令 (Exact Command — ALWAYS visible above the fold) -->
+        <div class="wysiwys-section">
+          <div id="command-label" class="label">将要执行的精确命令 · EXACT COMMAND</div>
+          <div id="command-card" class="cmd-card">
+            <pre id="command-box" class="cmd-box">{{.CommandLine}}</pre>
+            <div id="command-parts" class="cmd-parts">
+              <div class="cmd-part-row">
+                <span class="cmd-part-key">可执行文件</span>
+                <code id="cmd-binary-val" class="cmd-part-val">{{.CommandBinary}}</code>
+              </div>
+              <div class="cmd-part-row">
+                <span class="cmd-part-key">参数列表</span>
+                <div id="cmd-argv-list" class="cmd-argv-list">
+                  {{if .Argv}}
+                    {{range $i, $arg := .Argv}}
+                    <div class="cmd-arg-item"><span class="cmd-arg-idx">[{{$i}}]</span><code class="cmd-arg-val">{{$arg}}</code></div>
+                    {{end}}
+                  {{else}}
+                    <span class="cmd-arg-empty">无额外参数</span>
+                  {{end}}
+                </div>
+              </div>
+              <div id="workdir-section" class="cmd-part-row{{if not .WorkingDir}} is-hidden{{end}}">
+                <span class="cmd-part-key">工作目录</span>
+                <code id="workdir-box" class="cmd-part-val">{{.WorkingDir}}</code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. 载体与文件内容 (Artifacts / Payload) -->
+        <div class="wysiwys-section">
+          <div class="label">载体与文件内容 · ARTIFACTS</div>
+          <div id="artifacts-container" class="artifacts-list">
+            {{if .HasArtifacts}}
+              {{range .Artifacts}}
+              <div class="artifact-card">
+                <div class="artifact-head">
+                  <div class="artifact-name">{{.Name}}</div>
+                  <span class="artifact-lock-badge">已锁定防篡改</span>
+                </div>
+                <div class="artifact-path">{{.Path}}</div>
+                {{if .DifferentResolved}}
+                <div class="artifact-resolved">真实路径: {{.ResolvedPath}}</div>
+                {{end}}
+                <div class="artifact-meta">
+                  <span>{{.SizeLabel}}</span>
+                  {{if .Mode}}<span>权限 {{.Mode}}</span>{{end}}
+                  <span class="artifact-sha" title="{{.SHA256}}">SHA-256: {{.ShortSHA256}}</span>
+                </div>
+                {{if .SignatureInfo}}
+                <div class="artifact-sig">签名信息: {{.SignatureInfo}}</div>
+                {{end}}
+                {{if .IsText}}
+                <button type="button" class="btn-view-artifact" data-artifact-index="{{.Index}}">查看完整文件内容</button>
+                {{else}}
+                <div class="artifact-binary-note">二进制 / 安装包载体（仅校验全量 SHA-256）</div>
+                {{end}}
+              </div>
+              {{end}}
+            {{else}}
+              <div class="no-artifact-tag">无外部脚本/文件载体（纯系统命令）</div>
+            {{end}}
+          </div>
+        </div>
+
+        <!-- Add-Action Rule Preview (expandable YAML) -->
+        <div id="rule-section" class="wysiwys-section{{if not .IsAddAction}} is-hidden{{end}}">
+          <div class="label">新增白名单规则摘要</div>
+          <div id="rule-grid" class="rule-grid"></div>
+          <details class="yaml-details">
+            <summary class="yaml-summary">展开将写入 actions.yaml 的规则预览</summary>
+            <pre id="yaml-preview" class="cmd-box yaml-code"></pre>
+          </details>
+        </div>
+
+        <!-- Windows UAC Secure Desktop Screenshot -->
+        <div id="screenshot-section" class="wysiwys-section is-hidden">
+          <div class="label">Windows 安全桌面 / UAC 实时截图</div>
+          <div class="screenshot-card">
+            <div class="screenshot-bar">
+              <span id="desktop-label">Secure Desktop</span>
+              <span>点击图片放大</span>
+            </div>
+            <div id="screenshot-trigger" class="screenshot-wrap">
+              <img id="uac-screenshot" alt="Windows UAC Screenshot">
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsed immediately once decided -->
+      <section id="countdown-section" class="countdown-wrap">
+        <div class="countdown-text">
+          <span>单次审批 · 所见即所签 · 超时自动失效</span>
+          <span id="countdown-label" class="countdown-val">--</span>
+        </div>
+        <div class="progress-track">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+      </section>
+
+      <section id="actions-section" class="actions">
+        <button id="btn-approve" class="btn btn-approve" type="button">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/>
+            <path d="M14 13.12c0 2.38 0 6.38-1 8.88"/>
+            <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/>
+            <path d="M2 12a10 10 0 0 1 18-6"/>
+            <path d="M2 16h.01"/>
+            <path d="M21.8 16c.2-2 .131-5.354 0-6"/>
+            <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/>
+            <path d="M8.65 22c.21-.66.45-1.32.57-2"/>
+            <path d="M9 6.8a6 6 0 0 1 9 5.2v2"/>
+          </svg>
+          <span id="btn-approve-label">指纹批准（仅本次）</span>
+        </button>
+        <button id="btn-deny" class="btn btn-deny" type="button">拒绝</button>
+      </section>
+
+      <div id="status-banner" class="status-banner" role="status"></div>
+
+      <div id="payload-hash" class="hash-foot">Payload SHA-256: {{.PayloadSHA256}}</div>
+    </main>
+  </div>
+
+  <!-- Full-height File Content Viewer Sheet -->
+  <div id="file-modal" class="file-modal is-hidden" role="dialog" aria-modal="true" aria-label="文件内容审查">
+    <div class="file-modal-sheet">
+      <div class="file-modal-header">
+        <div class="file-modal-title-wrap">
+          <div id="file-modal-name" class="file-modal-name">file</div>
+          <span class="artifact-lock-badge">已锁定防篡改</span>
+        </div>
+        <div class="file-modal-actions">
+          <button id="file-modal-copy" class="file-modal-btn" type="button">复制内容</button>
+          <button id="file-modal-close" class="file-modal-btn file-modal-btn-close" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="file-modal-meta">
+        <div id="file-modal-path" class="file-modal-path"></div>
+        <div id="file-modal-sha" class="file-modal-sha"></div>
+      </div>
+      <div id="file-modal-truncated" class="file-modal-warn is-hidden">
+        文件超过 256 KiB，仅展示前 256 KiB 预览；执行前将校验完整文件的 SHA-256。
+      </div>
+      <div id="file-modal-body" class="file-modal-body">
+        <div class="file-modal-loading">正在加载已签名文件内容...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tap-to-zoom lightbox for UAC screenshot -->
+  <div id="lightbox" class="lightbox is-hidden" role="dialog" aria-modal="true" aria-label="UAC 截图放大预览">
+    <button id="lightbox-close" class="lightbox-close" type="button">关闭预览</button>
+    <img id="lightbox-img" alt="Windows UAC Screenshot Zoomed">
+  </div>
+
+  <script src="/static/webauthn.js?v={{.AssetVersion}}"></script>
+</body>
+</html>

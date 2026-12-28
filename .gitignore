@@ -1,0 +1,34 @@
+# Binaries
+/gatepass
+/gatepass.exe
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test artifacts
+*.test
+*.out
+coverage.html
+
+# Runtime sockets, locks, tokens & logs
+*.sock
+*.token
+*.lock
+*.pid
+*.log
+
+# Local dev configs / secrets / certs
+.env
+*.pem
+*.key
+*.crt
+certs/
+audit.jsonl
+credentials.json
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

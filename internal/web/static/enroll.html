@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090e1a">
+  <title>GatePass · 绑定本机指纹</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="enroll-root" class="container" data-token="{{.Token}}">
+    <header class="brand">
+      <div class="brand-top">
+        <div class="brand-title">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+              <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+            </svg>
+          </span>
+          <span>GatePass</span>
+        </div>
+        <span id="enroll-state-pill" class="state-pill state-pending">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="enroll-state-text">设备绑定</span>
+        </span>
+      </div>
+      <div class="brand-sub">
+        <span class="host-pill">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"/>
+            <line x1="8" y1="21" x2="16" y2="21"/>
+            <line x1="12" y1="17" x2="12" y2="21"/>
+          </svg>
+          <span class="host-text">{{.Host}} · {{.OS}}</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="card">
+      <!-- Shown once Passkey registration succeeds -->
+      <section id="enroll-done-card" class="decision-card decision-completed is-hidden" aria-live="polite">
+        <div class="decision-head">
+          <div class="decision-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12"/>
+            </svg>
+          </div>
+          <div class="decision-copy">
+            <div class="decision-title">指纹 Passkey 绑定成功</div>
+            <div id="enroll-done-desc" class="decision-desc"></div>
+          </div>
+        </div>
+        <div class="close-cue">绑定已完成，可关闭此页面</div>
+      </section>
+
+      <section id="enroll-form-section">
+        <h1>绑定手机指纹 / Passkey</h1>
+        <p class="subtitle">
+          绑定后，AI Agent 请求执行提权命令或 Windows UAC 操作时，必须由本机生物识别单次签名批准。
+        </p>
+
+        <div class="info-box">
+          <div class="info-box-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"/>
+              <line x1="12" y1="16" x2="12" y2="12"/>
+              <line x1="12" y1="8" x2="12.01" y2="8"/>
+            </svg>
+            <span>安全说明 · 本机系统凭证管理器托管</span>
+          </div>
+          <ul class="info-list">
+            <li>Passkey 私钥由手机自带的<strong>系统凭证管理器</strong>（如 Android 密码管理器 / Google 密码管理工具 / iOS 钥匙串）生成并保护，永不离开设备。</li>
+            <li>GatePass 网关仅保存公钥与设备名称；每次审批都会强制验证指纹或锁屏生物识别，且仅对当前单次操作生效。</li>
+          </ul>
+        </div>
+
+        <div class="label">设备名称（用于审计记录）</div>
+        <input id="device-label" class="input" type="text" maxlength="64" placeholder="例如：我的 Android 手机" value="My Phone" autocomplete="off">
+
+        <div class="actions">
+          <button id="btn-enroll" class="btn btn-primary" type="button">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/>
+              <path d="M14 13.12c0 2.38 0 6.38-1 8.88"/>
+              <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/>
+              <path d="M2 12a10 10 0 0 1 18-6"/>
+              <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/>
+              <path d="M9 6.8a6 6 0 0 1 9 5.2v2"/>
+            </svg>
+            <span>绑定本机指纹 / Passkey</span>
+          </button>
+        </div>
+
+        <div id="status-banner" class="status-banner" role="status"></div>
+      </section>
+
+      <div class="hash-foot">RP ID: {{.RPID}} · 一次性绑定令牌有效期 5 分钟</div>
+    </main>
+  </div>
+  <script src="/static/webauthn.js"></script>
+</body>
+</html>

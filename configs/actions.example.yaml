@@ -1,0 +1,150 @@
+version: 1
+# GatePass v0.2 policy flags:
+# allow_adhoc: permits phone-fingerprint-approved one-time elevated (root/LocalSystem) commands
+#   via `gatepass_request_adhoc` (strictly absolute binary + argv, no shell interpolation, hard safety seatbelt).
+#   Set to false if you want to restrict elevated execution strictly to pre-declared actions below.
+allow_adhoc: true
+# allow_add_action: permits proposing new permanent allowlist rules via `gatepass_request_add_action`
+#   (NEVER applied silently; always requires phone fingerprint approval before atomic YAML write & hot-reload).
+allow_add_action: true
+actions:
+  # ---------------- macOS allowlisted privileged actions ----------------
+  - id: upgrade_flowgate
+    title: "Upgrade FlowGate (macOS)"
+    description: "Install a signed FlowGate .pkg installer from the user's Downloads folder."
+    platform: darwin
+    risk: high
+    command: /usr/sbin/installer
+    fixed_args:
+      - "-pkg"
+      - "${pkg_path}"
+      - "-target"
+      - "/"
+    timeout_seconds: 180
+    requires_helper: true
+    params:
+      pkg_path:
+        description: "Absolute path to FlowGate .pkg inside /Users/"
+        type: path
+        required: true
+        allowed_prefixes:
+          - "/Users/"
+          - "/tmp/gatepass-"
+        allowed_suffixes:
+          - ".pkg"
+
+  - id: install_pkg
+    title: "Install Signed macOS Package (.pkg)"
+    description: "Run macOS /usr/sbin/installer for an allowlisted .pkg file."
+    platform: darwin
+    risk: high
+    command: /usr/sbin/installer
+    fixed_args:
+      - "-pkg"
+      - "${pkg_path}"
+      - "-target"
+      - "/"
+    timeout_seconds: 180
+    requires_helper: true
+    params:
+      pkg_path:
+        description: "Absolute path to .pkg file"
+        type: path
+        required: true
+        allowed_prefixes:
+          - "/Users/"
+          - "/tmp/gatepass-"
+        allowed_suffixes:
+          - ".pkg"
+
+  - id: restart_service
+    title: "Restart macOS LaunchDaemon Service"
+    description: "Kickstart an allowlisted macOS system LaunchDaemon via launchctl."
+    platform: darwin
+    risk: medium
+    command: /bin/launchctl
+    fixed_args:
+      - "kickstart"
+      - "-k"
+      - "system/${service_label}"
+    timeout_seconds: 30
+    requires_helper: true
+    params:
+      service_label:
+        description: "Allowlisted launchd service label"
+        type: enum
+        required: true
+        allowed_values:
+          - "com.tailscale.tailscaled"
+          - "com.gatepass.flowgate"
+
+  # ---------------- Windows allowlisted privileged actions ----------------
+  # Note: Windows interactive UAC prompts (Alt+Y / normalized click + screenshot)
+  # are handled directly by the `gatepass_uac_request` MCP tool via GatePassSecDesk.
+  - id: upgrade_flowgate_win
+    title: "Upgrade FlowGate (Windows MSI)"
+    description: "Silently install an allowlisted FlowGate .msi package via msiexec as LocalSystem."
+    platform: windows
+    risk: high
+    command: C:\Windows\System32\msiexec.exe
+    fixed_args:
+      - "/i"
+      - "${msi_path}"
+      - "/qn"
+      - "/norestart"
+    timeout_seconds: 180
+    requires_helper: true
+    params:
+      msi_path:
+        description: "Absolute path to FlowGate .msi under C:\\Users\\"
+        type: path
+        required: true
+        allowed_prefixes:
+          - 'C:\Users\'
+          - 'C:\ProgramData\GatePass\staging\'
+        allowed_suffixes:
+          - ".msi"
+
+  - id: install_msi
+    title: "Install Windows MSI Package"
+    description: "Silently install an allowlisted .msi package via msiexec."
+    platform: windows
+    risk: high
+    command: C:\Windows\System32\msiexec.exe
+    fixed_args:
+      - "/i"
+      - "${msi_path}"
+      - "/qn"
+      - "/norestart"
+    timeout_seconds: 180
+    requires_helper: true
+    params:
+      msi_path:
+        description: "Absolute path to .msi installer"
+        type: path
+        required: true
+        allowed_prefixes:
+          - 'C:\Users\'
+          - 'C:\ProgramData\GatePass\staging\'
+        allowed_suffixes:
+          - ".msi"
+
+  - id: restart_service_win
+    title: "Restart Windows Service"
+    description: "Restart an allowlisted Windows service using sc.exe."
+    platform: windows
+    risk: medium
+    command: C:\Windows\System32\sc.exe
+    fixed_args:
+      - "start"
+      - "${service_name}"
+    timeout_seconds: 30
+    requires_helper: true
+    params:
+      service_name:
+        description: "Allowlisted Windows service name"
+        type: enum
+        required: true
+        allowed_values:
+          - "Tailscale"
+          - "FlowGate"
