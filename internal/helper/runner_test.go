@@ -90,7 +90,8 @@ actions:
 	}
 
 	// Socket helper rejects unauthenticated ExecRequest AND auto-exits after idle timeout.
-	sockDir, err := os.MkdirTemp("", "gp-")
+	// Use /tmp so sun_path stays well below macOS's 104-byte limit even when $TMPDIR is long.
+	sockDir, err := os.MkdirTemp("/tmp", "gp-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +249,7 @@ actions: []
 
 	// 3. ServeHelperSocket peer UID enforcement and HelperAvailable accessibility check.
 	t.Run("socket_mode_peer_uid_and_availability", func(t *testing.T) {
-		sockDir, err := os.MkdirTemp("", "gp-uid-")
+		sockDir, err := os.MkdirTemp("/tmp", "gp-uid-")
 		if err != nil {
 			t.Fatal(err)
 		}

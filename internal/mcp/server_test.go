@@ -33,8 +33,24 @@ func (stubExec) CaptureUACScreenshot(context.Context) ([]byte, string, bool, err
 	return []byte{0x89, 'P', 'N', 'G'}, "Winlogon", true, nil
 }
 
+// shortSocketDir returns a short temporary directory on Unix so Unix domain
+// socket paths stay well below macOS's 104-byte sun_path limit even when
+// $TMPDIR is long (e.g. GitHub Actions macos-latest runners).
+func shortSocketDir(t *testing.T, prefix string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp, %q): %v", prefix, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestMCPStdioEndToEndAgainstInProcessGateway(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := shortSocketDir(t, "gp-mcp-")
 	paths := config.Paths{ConfigDir: tmp}
 	store, err := auth.NewStore(paths.CredentialsFile())
 	if err != nil {
@@ -263,12 +279,8 @@ actions:
 }
 
 func TestOnDemandBackendZeroProcessReadOnlyAndAutoSpawn(t *testing.T) {
-	// Use short temp dir so Unix sun_path stays well under macOS 104-byte limit.
-	cfgDir, err := os.MkdirTemp("", "gp-od-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(cfgDir) })
+	// Use short temp dir under /tmp on Unix so sun_path stays well under macOS 104-byte limit even with long $TMPDIR.
+	cfgDir := shortSocketDir(t, "gp-od-")
 	paths := config.Paths{ConfigDir: cfgDir}
 	t.Setenv("GATEPASS_ACTIONS_FILE", paths.ActionsFile())
 

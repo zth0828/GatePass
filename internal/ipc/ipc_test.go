@@ -4,12 +4,30 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/zth0828/gatepass/internal/approval"
 	"github.com/zth0828/gatepass/internal/config"
 )
+
+// shortSocketDir returns a short temporary directory on Unix so Unix domain
+// socket paths stay well below macOS's 104-byte sun_path limit even when
+// $TMPDIR is long (e.g. GitHub Actions macos-latest runners).
+func shortSocketDir(t *testing.T, prefix string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp, %q): %v", prefix, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
 
 type stubHandler struct{}
 
@@ -85,7 +103,7 @@ func TestIPCAuthAndStrictNonApprovalIsolation(t *testing.T) {
 	}
 
 	// Unix/loopback end-to-end ListenMCP + DialMCP
-	paths := config.Paths{ConfigDir: t.TempDir()}
+	paths := config.Paths{ConfigDir: shortSocketDir(t, "gp-ipc-")}
 	ep, err := ListenMCP(paths)
 	if err != nil {
 		t.Fatalf("ListenMCP: %v", err)

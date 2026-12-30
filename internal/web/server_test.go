@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -567,7 +568,7 @@ actions:
     title: "Base Check"
     platform: any
     risk: low
-    command: `+echoPath+`
+    command: `+strconv.Quote(echoPath)+`
     fixed_args: ["base"]
 `), 0o600); err != nil {
 		t.Fatal(err)
@@ -712,8 +713,12 @@ actions:
 		t.Fatalf("expected critical risk for elevated adhoc, got %s", elevResp.Risk)
 	}
 	doneElev := approveViaWebAuthn(elevResp)
-	if doneElev.Status != approval.StatusFailed || !strings.Contains(doneElev.Result.Error, "install-macos.sh") {
-		t.Fatalf("expected actionable helper install hint, got: %+v", doneElev.Result)
+	wantInstallHint := "install-macos.sh"
+	if runtime.GOOS == "windows" {
+		wantInstallHint = "install-windows.ps1"
+	}
+	if doneElev.Status != approval.StatusFailed || !strings.Contains(doneElev.Result.Error, wantInstallHint) {
+		t.Fatalf("expected actionable helper install hint (%s), got: %+v", wantInstallHint, doneElev.Result)
 	}
 
 	// 4. Propose adding a new permanent allowlist action via WebAuthn -> atomic persist + hot-reload
@@ -1240,7 +1245,8 @@ actions:
 	}
 
 	// Start real Unix socket helper speaking v0.4 signed-only protocol!
-	sockDir, err := os.MkdirTemp("", "gp-v04-")
+	// Use /tmp so sun_path stays well below macOS's 104-byte limit even when $TMPDIR is long.
+	sockDir, err := os.MkdirTemp("/tmp", "gp-v04-")
 	if err != nil {
 		t.Fatal(err)
 	}

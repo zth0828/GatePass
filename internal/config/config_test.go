@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -38,6 +39,7 @@ func TestParseAndResolveArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	allowedPrefix := allowedDir + string(filepath.Separator)
 	yml := `
 version: 1
 actions:
@@ -52,7 +54,7 @@ actions:
       pkg_path:
         type: path
         required: true
-        allowed_prefixes: ["` + allowedDir + `/"]
+        allowed_prefixes: [` + strconv.Quote(allowedPrefix) + `]
         allowed_suffixes: [".pkg"]
         sha256: "` + pkgHash + `"
       target:
@@ -87,7 +89,8 @@ actions:
 	}
 
 	// Reject path traversal
-	if _, _, err := act.ResolveArgs(map[string]string{"pkg_path": allowedDir + "/../outside/evil.pkg"}); err == nil {
+	traversalPath := allowedDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "outside" + string(filepath.Separator) + "evil.pkg"
+	if _, _, err := act.ResolveArgs(map[string]string{"pkg_path": traversalPath}); err == nil {
 		t.Fatal("expected error for path traversal")
 	}
 
