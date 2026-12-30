@@ -12,61 +12,27 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    env:
-      CGO_ENABLED: "0"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Checkout requested tag if present
-        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/${INPUT_TAG}" >/dev/null; then
-            git checkout "refs/tags/${INPUT_TAG}"
-          fi
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run go vet and unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -count=1 ./...
-
-  release:
-    name: Build & Publish Release
-    needs: verify
+  resolve:
+    name: Resolve Release Target
     runs-on: ubuntu-latest
-    env:
-      CGO_ENABLED: "0"
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve release metadata
+      - name: Resolve and validate release metadata
         id: meta
         shell: bash
         env:
@@ -80,7 +46,7 @@ jobs:
           elif [ -n "${INPUT_TAG}" ]; then
             TAG="${INPUT_TAG}"
             if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-              git checkout "refs/tags/${TAG}"
+              git checkout --detach "refs/tags/${TAG}"
             fi
           else
             TAG="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
@@ -90,15 +56,16 @@ jobs:
             fi
           fi
 
-          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "Error: release tag '${TAG}' must match v<major>.<minor>.<patch>[(-|.)prerelease]." >&2
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: release tag '${TAG}' must match SemVer v<major>.<minor>.<patch>[-prerelease]." >&2
             exit 1
           fi
 
           VERSION="${TAG#v}"
-          COMMIT="$(git rev-parse --short=7 HEAD)"
-          BUILD_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
-          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMMIT="$(git rev-parse --short=7 "${COMMIT_SHA}")"
+          BUILD_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "${COMMIT_SHA}")"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "${COMMIT_SHA}")"
           PRERELEASE="false"
           if [[ "${TAG}" == *-* ]]; then
             PRERELEASE="true"
@@ -106,15 +73,59 @@ jobs:
 
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "commit_sha=${COMMIT_SHA}" >> "${GITHUB_OUTPUT}"
           echo "commit=${COMMIT}" >> "${GITHUB_OUTPUT}"
           echo "build_date=${BUILD_DATE}" >> "${GITHUB_OUTPUT}"
           echo "source_date_epoch=${SOURCE_DATE_EPOCH}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
 
-          echo "Resolved release: tag=${TAG} version=${VERSION} commit=${COMMIT} date=${BUILD_DATE} prerelease=${PRERELEASE}"
+          echo "Resolved release: tag=${TAG} version=${VERSION} commit_sha=${COMMIT_SHA} commit=${COMMIT} date=${BUILD_DATE} prerelease=${PRERELEASE}"
+
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet and unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -count=1 ./...
+
+  release:
+    name: Build & Publish Release
+    needs: [resolve, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.commit_sha }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -122,11 +133,11 @@ jobs:
       - name: Build and package release archives
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          COMMIT: ${{ steps.meta.outputs.commit }}
-          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
-          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          BUILD_DATE: ${{ needs.resolve.outputs.build_date }}
+          SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         run: |
           set -euo pipefail
           rm -rf dist stage
@@ -225,7 +236,7 @@ jobs:
         id: notes
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           python3 - "${TAG}" "CHANGELOG.md" "dist/RELEASE_NOTES.md" <<'PYEOF'
@@ -264,33 +275,35 @@ jobs:
 
       - name: Publish GitHub Release (with CHANGELOG notes)
         if: steps.notes.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: GatePass ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          target_commitish: ${{ needs.resolve.outputs.commit_sha }}
+          name: GatePass ${{ needs.resolve.outputs.tag }}
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: false
           fail_on_unmatched_files: true
           files: |
-            dist/gatepass_${{ steps.meta.outputs.tag }}_darwin_arm64.tar.gz
-            dist/gatepass_${{ steps.meta.outputs.tag }}_darwin_amd64.tar.gz
-            dist/gatepass_${{ steps.meta.outputs.tag }}_windows_amd64.zip
-            dist/gatepass_${{ steps.meta.outputs.tag }}_windows_arm64.zip
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_darwin_arm64.tar.gz
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_darwin_amd64.tar.gz
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_windows_amd64.zip
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_windows_arm64.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release (auto-generated notes fallback)
         if: steps.notes.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: GatePass ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          target_commitish: ${{ needs.resolve.outputs.commit_sha }}
+          name: GatePass ${{ needs.resolve.outputs.tag }}
+          prerelease: ${{ needs.resolve.outputs.prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/gatepass_${{ steps.meta.outputs.tag }}_darwin_arm64.tar.gz
-            dist/gatepass_${{ steps.meta.outputs.tag }}_darwin_amd64.tar.gz
-            dist/gatepass_${{ steps.meta.outputs.tag }}_windows_amd64.zip
-            dist/gatepass_${{ steps.meta.outputs.tag }}_windows_arm64.zip
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_darwin_arm64.tar.gz
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_darwin_amd64.tar.gz
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_windows_amd64.zip
+            dist/gatepass_${{ needs.resolve.outputs.tag }}_windows_arm64.zip
             dist/SHA256SUMS.txt

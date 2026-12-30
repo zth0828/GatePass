@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -74,7 +75,11 @@ func TestVersionLDFlagsInjection(t *testing.T) {
 	}
 	binPath := filepath.Join(tmp, binName)
 
-	ldflags := "-X main.version=0.4.0-test -X main.commit=deadbee -X main.buildDate=2026-12-30T01:02:03Z -X github.com/zth0828/gatepass/internal/mcp.ServerVersion=0.4.0-test"
+	const wantVersion = "0.4.0-test"
+	ldflags := "-X main.version=" + wantVersion +
+		" -X main.commit=deadbee" +
+		" -X main.buildDate=2026-12-30T01:02:03Z" +
+		" -X github.com/zth0828/gatepass/internal/mcp.ServerVersion=" + wantVersion
 	buildCmd := exec.Command("go", "build", "-trimpath", "-ldflags", ldflags, "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build with ldflags failed: %v\n%s", err, string(out))
@@ -86,8 +91,32 @@ func TestVersionLDFlagsInjection(t *testing.T) {
 		t.Fatalf("gatepass version failed: %v\n%s", err, string(out))
 	}
 	got := strings.TrimSpace(string(out))
-	want := formatVersion("0.4.0-test", "deadbee", "2026-12-30T01:02:03Z", runtime.GOOS, runtime.GOARCH)
+	want := formatVersion(wantVersion, "deadbee", "2026-12-30T01:02:03Z", runtime.GOOS, runtime.GOARCH)
 	if got != want {
 		t.Fatalf("gatepass version output = %q, want %q", got, want)
+	}
+
+	mcpCmd := exec.Command(binPath, "mcp")
+	mcpCmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}` + "\n")
+	mcpOut, err := mcpCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gatepass mcp initialize failed: %v\n%s", err, string(mcpOut))
+	}
+	var initResp struct {
+		Result struct {
+			ServerInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(mcpOut))), &initResp); err != nil {
+		t.Fatalf("parse gatepass mcp initialize response: %v\nraw: %s", err, string(mcpOut))
+	}
+	if initResp.Result.ServerInfo.Name != "gatepass" {
+		t.Fatalf("MCP serverInfo.name = %q, want %q", initResp.Result.ServerInfo.Name, "gatepass")
+	}
+	if initResp.Result.ServerInfo.Version != wantVersion {
+		t.Fatalf("MCP serverInfo.version = %q, want %q", initResp.Result.ServerInfo.Version, wantVersion)
 	}
 }
