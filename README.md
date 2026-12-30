@@ -1,5 +1,7 @@
 # GatePass
 
+[![Release](https://img.shields.io/github/v/release/zth0828/GatePass?display_name=tag&color=2563eb)](https://github.com/zth0828/GatePass/releases/latest)
+[![CI](https://github.com/zth0828/GatePass/actions/workflows/ci.yml/badge.svg)](https://github.com/zth0828/GatePass/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-v0.4.0-2563eb)](./CHANGELOG.md)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](./go.mod)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-334155)](#平台提权组件安装与验证)
@@ -121,17 +123,83 @@ v0.4.0 将信任根从用户态 `gatepass serve` 彻底上移到特权端（macO
 
 ## 快速开始
 
-### 1. 编译单文件二进制
+### 1. 获取二进制（推荐直接下载预编译 Release，无需安装 Go）
+
+#### 方式一（推荐）：下载 GitHub Release 预编译包
+
+前往 [GitHub Releases](https://github.com/zth0828/GatePass/releases/latest) 下载对应平台的压缩包与 `SHA256SUMS.txt`（纯 Go `CGO_ENABLED=0` 静态构建，内含二进制、平台安装脚本与 `configs/actions.example.yaml`）：
+
+| 平台 | 架构 | 预编译归档文件名 |
+| --- | --- | --- |
+| macOS（Apple Silicon） | `darwin/arm64` | `gatepass_<tag>_darwin_arm64.tar.gz` |
+| macOS（Intel） | `darwin/amd64` | `gatepass_<tag>_darwin_amd64.tar.gz` |
+| Windows（x64） | `windows/amd64` | `gatepass_<tag>_windows_amd64.zip` |
+| Windows（ARM64） | `windows/arm64` | `gatepass_<tag>_windows_arm64.zip` |
+
+**macOS（Apple Silicon / Intel）下载、校验并安装：**
 
 ```bash
-# 当前平台
-go build -o ./gatepass ./cmd/gatepass
+# 1. 指定版本并自动识别芯片架构（arm64 / amd64）
+TAG="v0.4.0"
+ARCH="$(uname -m | sed 's/x86_64/amd64/')"
+ARCHIVE="gatepass_${TAG}_darwin_${ARCH}.tar.gz"
+BASE_URL="https://github.com/zth0828/GatePass/releases/download/${TAG}"
+
+# 2. 下载归档与 SHA-256 校验清单
+curl -fL -o "${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+curl -fL -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
+grep "${ARCHIVE}" SHA256SUMS.txt | shasum -a 256 -c -
+
+# 3. 解压（若未做 Apple 公证导致 Gatekeeper 拦截，先清除 quarantine 属性）
+tar -xzf "${ARCHIVE}"
+cd "gatepass_${TAG}_darwin_${ARCH}"
+xattr -dr com.apple.quarantine ./gatepass 2>/dev/null || true
+
+# 4. 安装用户态 CLI（供 MCP 客户端调用）并验证版本
+mkdir -p "$HOME/.local/bin"
+install -m 0755 ./gatepass "$HOME/.local/bin/gatepass"
+# 如需全局可用，也可改为：sudo install -m 0755 ./gatepass /usr/local/bin/gatepass
+"$HOME/.local/bin/gatepass" version
+```
+
+**Windows（`windows/amd64`，ARM64 同理替换为 `windows_arm64`）下载、校验并安装：**
+
+```powershell
+# 1. 下载预编译压缩包与 SHA256SUMS.txt
+$Tag = "v0.4.0"
+$Archive = "gatepass_${Tag}_windows_amd64.zip"
+$BaseUrl = "https://github.com/zth0828/GatePass/releases/download/${Tag}"
+
+Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $Archive
+Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"
+
+# 2. 校验 SHA-256
+$Expected = (Select-String -Path "SHA256SUMS.txt" -Pattern ([regex]::Escape($Archive))).Line.Split()[0]
+$Actual = (Get-FileHash -Algorithm SHA256 -Path $Archive).Hash.ToLower()
+if ($Actual -ne $Expected.ToLower()) { throw "SHA256 mismatch: $Actual != $Expected" }
+
+# 3. 解除下载标记（浏览器下载时常用）并解压
+Unblock-File -Path $Archive
+Expand-Archive -Path $Archive -DestinationPath . -Force
+Set-Location "gatepass_${Tag}_windows_amd64"
+.\gatepass.exe version
+
+# 4. （可选，需管理员 PowerShell）安装 GatePassSecDesk 服务并拷贝至 C:\Program Files\GatePass\gatepass.exe
+.\scripts\install-windows.ps1 -BinaryPath .\gatepass.exe
+```
+
+#### 方式二：从源码编译（需要 Go 1.26+）
+
+```bash
+# 当前平台（纯 Go，无需 CGO）
+CGO_ENABLED=0 go build -trimpath -o ./gatepass ./cmd/gatepass
 
 # Windows amd64
-go build -o ./gatepass.exe ./cmd/gatepass
+CGO_ENABLED=0 go build -trimpath -o ./gatepass.exe ./cmd/gatepass
 
-# 在 Windows/Linux 上交叉验证 macOS 编译
-GOOS=darwin go build ./...
+# 跨平台交叉编译验证
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath ./cmd/gatepass
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath ./cmd/gatepass
 ```
 
 ### 2. 开启 Tailscale HTTPS（默认推荐）
@@ -178,15 +246,222 @@ GatePass 提供标准 MCP stdio JSON-RPC 2.0 Server（`gatepass mcp`），暴露
 | --- | --- | --- |
 | `gatepass_status` | **0 后台进程** | 只读查询网关态、Tailscale URL、Passkey 数、Helper 状态及 `actions_error` |
 | `gatepass_list_actions` | **0 后台进程** | 只读列出当前平台白名单动作 |
-| `gatepass_request_action` | 按需拉起 | 提交预置白名单动作审批（必填 `summary` + `reason`，支持 `inspect_files`、`wait_seconds`、`callback_url`） |
-| `gatepass_uac_request` | 按需拉起 | Windows 专用：截取 `Winlogon`/UAC 安全桌面截图并提交手机指纹审批（`Alt+Y` 或归一化点击） |
-| `gatepass_request_adhoc` | 按需拉起 | 一次性临时命令（绝对路径 + `argv`，无 Shell 插值 + 硬安全带 + TOCTOU 复验） |
+| `gatepass_request_action` | 按需拉起 | 提交预置白名单动作审批（必填 `summary` + `reason`，支持 `args`、`inspect_files`、`wait_seconds`、`callback_url`） |
+| `gatepass_uac_request` | 按需拉起 | Windows 专用：截取 `Winlogon`/UAC 安全桌面截图并提交手机指纹审批（`mode: "yes"` 发送 `Alt+Y`，或 `mode: "click"` 归一化坐标点击） |
+| `gatepass_request_adhoc` | 按需拉起 | 一次性临时命令（绝对路径 `command` + `args`，无 Shell 插值 + 硬安全带 + TOCTOU 复验） |
 | `gatepass_request_add_action` | 按需拉起 | 提议新增永久白名单规则（审批后原子写入并热加载；需 `allow_add_action: true`） |
 | `gatepass_check_request` | 不拉起 | 查询请求状态、绑定文件指纹与执行输出 |
-| `gatepass_wait_request` | 不拉起 | **事件驱动零轮询**阻塞等待结案（最长 600s） |
+| `gatepass_wait_request` | 不拉起 | **事件驱动零轮询**阻塞等待结案（`timeout_seconds`: 1–600，默认 300） |
+
+### 一句话让 AI 帮你安装并配置
+
+直接将下面这段话复制给 **Claude Code / Cursor / Codex / Orca**，让 AI 自动下载校验当前平台对应的 Release 二进制并写入 MCP 配置（涉及管理员提权安装与手机扫码绑定 Passkey 的步骤会自动交回给你手动完成）：
+
+```text
+请帮我安装并配置 GatePass MCP（仓库：https://github.com/zth0828/GatePass）：
+1. 检测当前操作系统和 CPU 架构，从 GitHub Releases 最新版本下载对应预编译包（darwin_arm64 / darwin_amd64 / windows_amd64 / windows_arm64）与 SHA256SUMS.txt，核对 SHA-256 校验和后解压安装二进制（macOS 若遇 Gatekeeper 拦截请执行 xattr -dr com.apple.quarantine，并安装到 ~/.local/bin/gatepass 或 /usr/local/bin/gatepass；Windows 请解压到本机目录或提示我以管理员运行 scripts\install-windows.ps1）。
+2. 将 `gatepass mcp` 配置到你当前所在的 MCP 客户端（Claude Code / Cursor / Codex / Claude Desktop / Orca）。
+3. 配置完成后调用 `gatepass_status` 验证 0 后台进程只读联通，并告诉我下一步需要我手动执行哪条命令来完成特权组件安装与 `gatepass enroll --root` 手机指纹绑定。
+```
+
+### 主流 MCP 客户端配置（macOS & Windows）
+
+> 以下路径假设 macOS 将二进制安装在 `/usr/local/bin/gatepass`（如安装在 `~/.local/bin/gatepass`，请替换为实际绝对路径），Windows 通过 `scripts\install-windows.ps1` 安装在 `C:\Program Files\GatePass\gatepass.exe`。
+
+#### 1. Claude Code（CLI + `.mcp.json`）
 
 ```bash
-# 接入示例（任意 MCP 客户端）
+# macOS（用户级）
+claude mcp add --transport stdio --scope user gatepass -- /usr/local/bin/gatepass mcp
+```
+
+```powershell
+# Windows PowerShell（用户级）
+claude mcp add --transport stdio --scope user gatepass -- "C:\Program Files\GatePass\gatepass.exe" mcp
+```
+
+或写入项目根目录 `.mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "gatepass": {
+      "type": "stdio",
+      "command": "/usr/local/bin/gatepass",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Windows `.mcp.json` 将 `"command"` 改为 `"C:\\Program Files\\GatePass\\gatepass.exe"` 即可。
+
+#### 2. Cursor（`.cursor/mcp.json` 或 `~/.cursor/mcp.json`）
+
+```json
+{
+  "mcpServers": {
+    "gatepass": {
+      "command": "/usr/local/bin/gatepass",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Windows 将 `"command"` 改为 `"C:\\Program Files\\GatePass\\gatepass.exe"`。
+
+#### 3. Codex（`~/.codex/config.toml`）
+
+```toml
+# macOS
+[mcp_servers.gatepass]
+command = "/usr/local/bin/gatepass"
+args = ["mcp"]
+```
+
+```toml
+# Windows（TOML 单引号字面量无需双反斜杠）
+[mcp_servers.gatepass]
+command = 'C:\Program Files\GatePass\gatepass.exe'
+args = ["mcp"]
+```
+
+#### 4. Claude Desktop（`claude_desktop_config.json`）
+
+- macOS 配置文件：`~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows 配置文件：`%APPDATA%\Claude\claude_desktop_config.json`
+
+```json
+{
+  "mcpServers": {
+    "gatepass": {
+      "command": "/usr/local/bin/gatepass",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Windows 将 `"command"` 改为 `"C:\\Program Files\\GatePass\\gatepass.exe"`，保存后重启 Claude Desktop。
+
+#### 5. Orca（`orca bot tools add`）
+
+```bash
+# macOS
+orca bot tools add "/usr/local/bin/gatepass mcp" --name gatepass
+```
+
+```powershell
+# Windows PowerShell（路径含空格时保留内层双引号）
+orca bot tools add '"C:\Program Files\GatePass\gatepass.exe" mcp' --name gatepass
+# 若已将 C:\Program Files\GatePass 加入 PATH，也可简写为：
+# orca bot tools add "gatepass.exe mcp" --name gatepass
+```
+
+配置后可用 `orca bot tools` 确认 `gatepass` 已就绪（Orca 也会自动继承你在 Claude Code / Codex 中配置的 MCP Server）。
+
+### 端到端 MCP 工具调用示例
+
+以下展示一次典型的零轮询审批链路（全部使用代码中的真实工具名与参数字段）：
+
+**Step 1 — 只读探活（`gatepass_status`，0 后台进程）：**
+
+```json
+// Tool: gatepass_status
+{}
+```
+
+```json
+{
+  "ok": true,
+  "gateway_running": false,
+  "gateway_mode": "on-demand",
+  "os": "darwin",
+  "tls_mode": "tailscale-cert",
+  "public_base_url": "https://demo-host.example-tailnet.ts.net:8443",
+  "rp_id": "demo-host.example-tailnet.ts.net",
+  "enrolled_passkeys": 1,
+  "helper_available": true,
+  "helper_mode": "launchd-socket:/var/run/gatepass-helper.sock",
+  "actions_loaded": 3
+}
+```
+
+**Step 2A — 发起预置白名单动作审批（`gatepass_request_action`，按需自动拉起网关）：**
+
+```json
+// Tool: gatepass_request_action
+{
+  "action_id": "restart_service",
+  "args": {
+    "service_label": "com.tailscale.tailscaled"
+  },
+  "summary": "重启本机 Tailscale 系统服务",
+  "reason": "更新网络配置后需要重启 tailscaled 使新路由生效"
+}
+```
+
+**Step 2B — 或发起 Windows UAC 安全桌面审批（`gatepass_uac_request`）：**
+
+```json
+// Tool: gatepass_uac_request
+{
+  "mode": "yes",
+  "summary": "确认 Windows 安装程序 UAC 提权弹窗",
+  "reason": "安装签名版工具包时触发了 Winlogon UAC 提示，需要机主核对截图后放行 Alt+Y"
+}
+```
+
+两类请求都会立即返回 `request_id` 与机主手机审批链接 `approval_url`（若传 `wait_seconds` 如 `300`，也可单次调用直接阻塞至结案）：
+
+```json
+{
+  "request_id": "req_0195f3c8a1b2",
+  "kind": "action",
+  "status": "pending",
+  "approval_url": "https://demo-host.example-tailnet.ts.net:8443/approve/req_0195f3c8a1b2?t=<token>",
+  "action_id": "restart_service",
+  "title": "Restart macOS LaunchDaemon Service",
+  "summary": "重启本机 Tailscale 系统服务",
+  "risk": "medium",
+  "payload_sha256": "8c2e...9a41",
+  "expires_at": "2026-12-30T12:05:00Z"
+}
+```
+
+**Step 3 — 事件驱动零轮询等待结案（`gatepass_wait_request`）：**
+
+```json
+// Tool: gatepass_wait_request
+{
+  "request_id": "req_0195f3c8a1b2",
+  "timeout_seconds": 300
+}
+```
+
+机主在手机按压指纹批准后，立即返回执行回执，宽限期后网关自动退出恢复 0 常驻后台：
+
+```json
+{
+  "request_id": "req_0195f3c8a1b2",
+  "kind": "action",
+  "status": "completed",
+  "action_id": "restart_service",
+  "approved_by": "Owner Phone",
+  "credential_id_prefix": "a1b2c3d4",
+  "result": {
+    "exit_code": 0,
+    "stdout": "",
+    "duration_ms": 420
+  }
+}
+```
+
+### CLI 辅助命令
+
+```bash
+# 直接启动 MCP stdio Server
 gatepass mcp
 
 # CLI 零轮询等待结案（completed=0，其他终态/错误=1）

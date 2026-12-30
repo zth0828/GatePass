@@ -384,10 +384,10 @@ actions:
 func TestMCPRejectsMissingSummaryOrReason(t *testing.T) {
 	srv := NewServer(nil)
 	cases := []struct {
-		name     string
-		tool     string
-		args     string
-		wantSub  string
+		name    string
+		tool    string
+		args    string
+		wantSub string
 	}{
 		{"action_missing_summary", "gatepass_request_action", `{"action_id":"demo","reason":"why"}`, "summary is required"},
 		{"action_missing_reason", "gatepass_request_action", `{"action_id":"demo","summary":"what"}`, "reason is required"},

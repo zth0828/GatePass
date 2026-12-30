@@ -31,7 +31,31 @@ import (
 	"github.com/zth0828/gatepass/internal/web"
 )
 
-const version = "0.4.0"
+var (
+	// Overridable via -ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."
+	version   = "0.4.0"
+	commit    = "none"
+	buildDate = "unknown"
+)
+
+func formatVersion(v, c, d, goos, goarch string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		v = "0.4.0"
+	}
+	base := fmt.Sprintf("gatepass %s (%s/%s)", v, goos, goarch)
+	var meta []string
+	if c = strings.TrimSpace(c); c != "" && c != "none" {
+		meta = append(meta, "commit="+c)
+	}
+	if d = strings.TrimSpace(d); d != "" && d != "unknown" {
+		meta = append(meta, "date="+d)
+	}
+	if len(meta) > 0 {
+		return base + " [" + strings.Join(meta, ", ") + "]"
+	}
+	return base
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -68,7 +92,7 @@ func main() {
 	case "audit-verify":
 		err = runAuditVerify()
 	case "version", "--version", "-v":
-		fmt.Printf("gatepass %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Println(formatVersion(version, commit, buildDate, runtime.GOOS, runtime.GOARCH))
 		return
 	case "help", "-h", "--help":
 		printUsage()

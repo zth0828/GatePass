@@ -90,30 +90,30 @@ type ExecutionResult struct {
 
 // Request represents an ephemeral in-memory approval request.
 type Request struct {
-	ID                 string              `json:"id"`
-	ViewToken          string              `json:"-"` // never exposed in unauthenticated JSON
-	CallbackURL        string              `json:"-"` // never exposed to phone browser
-	HelperSigned       bool                `json:"-"` // true when privileged helper owns WebAuthn challenge & execution
-	HelperChallengeID  string              `json:"-"`
-	HelperChallengeB64 string              `json:"-"`
+	ID                      string              `json:"id"`
+	ViewToken               string              `json:"-"` // never exposed in unauthenticated JSON
+	CallbackURL             string              `json:"-"` // never exposed to phone browser
+	HelperSigned            bool                `json:"-"` // true when privileged helper owns WebAuthn challenge & execution
+	HelperChallengeID       string              `json:"-"`
+	HelperChallengeB64      string              `json:"-"`
 	HelperRPID              string              `json:"-"`
 	HelperAllowedCreds      []string            `json:"-"`
 	HelperAllowedTransports map[string][]string `json:"-"`
 	Status                  Status              `json:"status"`
-	Payload            ActionPayload       `json:"payload"`
-	CanonicalPayload   []byte              `json:"-"`
-	PayloadSHA256      string              `json:"payload_sha256"`
-	CreatedAt          time.Time           `json:"created_at"`
-	ExpiresAt          time.Time           `json:"expires_at"`
-	DecidedAt          *time.Time          `json:"decided_at,omitempty"`
-	ApprovedBy         string              `json:"approved_by,omitempty"`
-	CredentialIDPrefix string              `json:"credential_id_prefix,omitempty"`
-	DenyReason         string              `json:"deny_reason,omitempty"`
-	DesktopName        string              `json:"desktop_name,omitempty"`
-	HasScreenshot      bool                `json:"has_screenshot"`
-	ScreenshotPNG      []byte              `json:"-"`
-	Artifacts          []artifact.Snapshot `json:"artifacts,omitempty"`
-	Result             *ExecutionResult    `json:"result,omitempty"`
+	Payload                 ActionPayload       `json:"payload"`
+	CanonicalPayload        []byte              `json:"-"`
+	PayloadSHA256           string              `json:"payload_sha256"`
+	CreatedAt               time.Time           `json:"created_at"`
+	ExpiresAt               time.Time           `json:"expires_at"`
+	DecidedAt               *time.Time          `json:"decided_at,omitempty"`
+	ApprovedBy              string              `json:"approved_by,omitempty"`
+	CredentialIDPrefix      string              `json:"credential_id_prefix,omitempty"`
+	DenyReason              string              `json:"deny_reason,omitempty"`
+	DesktopName             string              `json:"desktop_name,omitempty"`
+	HasScreenshot           bool                `json:"has_screenshot"`
+	ScreenshotPNG           []byte              `json:"-"`
+	Artifacts               []artifact.Snapshot `json:"artifacts,omitempty"`
+	Result                  *ExecutionResult    `json:"result,omitempty"`
 
 	done       chan struct{}
 	doneClosed bool
@@ -121,37 +121,37 @@ type Request struct {
 
 // CreateParams holds inputs for creating a new pending approval request.
 type CreateParams struct {
-	RequestID            string
-	Kind                 string
-	ActionID             string
-	Title                string
-	Summary              string
-	Risk                 string
-	Command              string
-	Argv                 []string
-	Args                 map[string]string
-	Elevated             bool
-	WorkingDir           string
-	TimeoutSeconds       int
-	ProposedAction       *config.ActionSpec
-	UACMode              string
-	UACX                 *float64
-	UACY                 *float64
-	Reason               string
-	Artifacts            []artifact.Snapshot
-	CallbackURL          string
-	DesktopName          string
-	ScreenshotPNG        []byte
-	TTL                  time.Duration
-	HelperSigned         bool
-	HelperChallengeID    string
-	HelperChallengeB64   string
+	RequestID               string
+	Kind                    string
+	ActionID                string
+	Title                   string
+	Summary                 string
+	Risk                    string
+	Command                 string
+	Argv                    []string
+	Args                    map[string]string
+	Elevated                bool
+	WorkingDir              string
+	TimeoutSeconds          int
+	ProposedAction          *config.ActionSpec
+	UACMode                 string
+	UACX                    *float64
+	UACY                    *float64
+	Reason                  string
+	Artifacts               []artifact.Snapshot
+	CallbackURL             string
+	DesktopName             string
+	ScreenshotPNG           []byte
+	TTL                     time.Duration
+	HelperSigned            bool
+	HelperChallengeID       string
+	HelperChallengeB64      string
 	HelperRPID              string
 	HelperAllowedCreds      []string
 	HelperAllowedTransports map[string][]string
 	AuthoritativePayload    *ActionPayload
-	PayloadSHA256        string
-	ExpiresAt            *time.Time
+	PayloadSHA256           string
+	ExpiresAt               *time.Time
 }
 
 // NewRequestID generates a cryptographically random request ID (req_<16-hex>).
@@ -350,26 +350,26 @@ func (m *Manager) Create(p CreateParams) (*Request, error) {
 		expiresAt = p.ExpiresAt.UTC()
 	}
 	req := &Request{
-		ID:                 reqID,
-		ViewToken:          viewTok,
-		CallbackURL:        p.CallbackURL,
-		HelperSigned:       p.HelperSigned,
-		HelperChallengeID:  p.HelperChallengeID,
-		HelperChallengeB64: p.HelperChallengeB64,
+		ID:                      reqID,
+		ViewToken:               viewTok,
+		CallbackURL:             p.CallbackURL,
+		HelperSigned:            p.HelperSigned,
+		HelperChallengeID:       p.HelperChallengeID,
+		HelperChallengeB64:      p.HelperChallengeB64,
 		HelperRPID:              p.HelperRPID,
 		HelperAllowedCreds:      append([]string(nil), p.HelperAllowedCreds...),
 		HelperAllowedTransports: cloneStringSliceMap(p.HelperAllowedTransports),
 		Status:                  StatusPending,
-		Payload:            payload,
-		CanonicalPayload:   canon,
-		PayloadSHA256:      hashHex,
-		CreatedAt:          now,
-		ExpiresAt:          expiresAt,
-		DesktopName:        p.DesktopName,
-		HasScreenshot:      len(p.ScreenshotPNG) > 0,
-		ScreenshotPNG:      append([]byte(nil), p.ScreenshotPNG...),
-		Artifacts:          snapsCopy,
-		done:               make(chan struct{}),
+		Payload:                 payload,
+		CanonicalPayload:        canon,
+		PayloadSHA256:           hashHex,
+		CreatedAt:               now,
+		ExpiresAt:               expiresAt,
+		DesktopName:             p.DesktopName,
+		HasScreenshot:           len(p.ScreenshotPNG) > 0,
+		ScreenshotPNG:           append([]byte(nil), p.ScreenshotPNG...),
+		Artifacts:               snapsCopy,
+		done:                    make(chan struct{}),
 	}
 	m.requests[reqID] = req
 	snap := cloneRequest(req)

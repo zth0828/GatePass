@@ -17,8 +17,11 @@ import (
 const (
 	ProtocolVersion = "2024-11-05"
 	ServerName      = "gatepass"
-	ServerVersion   = "0.4.0"
 )
+
+// ServerVersion is reported in MCP initialize serverInfo.version and may be
+// overridden at link time via -ldflags "-X github.com/zth0828/gatepass/internal/mcp.ServerVersion=...".
+var ServerVersion = "0.4.0"
 
 // Backend is the read/submit/wait-only IPC interface consumed by the MCP server.
 type Backend interface {
